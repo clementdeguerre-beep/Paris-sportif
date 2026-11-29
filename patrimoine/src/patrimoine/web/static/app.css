@@ -311,6 +311,19 @@ dialog.modal::backdrop { background: rgba(6, 4, 14, 0.72); backdrop-filter: blur
 .note.error { background: var(--serious-soft); color: var(--serious); }
 .stats-line { display: flex; flex-wrap: wrap; gap: 8px; }
 #imp { display: flex; flex-direction: column; gap: 16px; }
+.bank-help { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 8px; }
+.bank-help details { background: var(--nav-active); border-radius: 12px; padding: 10px 14px; font-size: 13px; }
+.bank-help summary { cursor: pointer; font-weight: 600; }
+.bank-help p { margin: 8px 0 2px; color: var(--muted-2); line-height: 1.55; }
+.steps { margin: 0; padding-left: 22px; display: flex; flex-direction: column; gap: 8px; color: var(--muted-2); line-height: 1.55; }
+.steps b, .steps code { color: var(--text); }
+code { font-family: ui-monospace, "SFMono-Regular", Menlo, monospace; font-size: 12.5px; background: #120E20; border: 1px solid var(--border); border-radius: 6px; padding: 1px 6px; word-break: break-all; }
+.bank-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 8px; max-height: 320px; overflow-y: auto; }
+.bank-item { display: flex; align-items: center; gap: 10px; min-height: 44px; padding: 8px 12px; border-radius: 12px; border: 1px solid var(--border); background: #120E20; color: var(--text); cursor: pointer; text-align: left; }
+.bank-item:hover, .bank-item:focus-visible { border-color: var(--accent); background: var(--insight-bg); }
+.bank-item span:first-of-type { flex: 1; }
+.bank-title { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.hint.bad { color: var(--serious); }
 .mapping { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; }
 
 .toast {

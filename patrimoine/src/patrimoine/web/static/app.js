@@ -180,8 +180,10 @@ function renderNav() {
 async function loadMeta() { state.meta = await api("/api/meta"); renderNav(); }
 
 async function route() {
-  const [page] = location.hash.replace(/^#\/?/, "").split("/");
+  const [path, query] = location.hash.replace(/^#\/?/, "").split("?");
+  const [page] = path.split("/");
   state.page = PAGES.some((p) => p.id === page) ? page : "apercu";
+  state.params = new URLSearchParams(query || "");
   renderNav();
   tip.hide();
   await renderPage(true);
@@ -830,7 +832,8 @@ function updateFi() {
 
 // ====================================================================== page : comptes
 async function renderAccounts() {
-  const d = await api("/api/accounts");
+  const [d, bank] = await Promise.all([api("/api/accounts"), api("/api/banques")]);
+  state.bank = bank;
   state.accounts = new Map(d.accounts.map((a) => [a.id, a]));
   const groups = Object.entries(state.meta.account_types).map(([type, label]) => [label, d.accounts.filter((a) => a.type === type)]).filter(([, list]) => list.length);
   main().innerHTML = `
@@ -838,10 +841,7 @@ async function renderAccounts() {
     <div><div class="kicker">Patrimoine net ${esc(eur(d.net_worth))}</div><h1>Comptes</h1></div>
     <div class="actions"><button class="btn" data-action="new-account">${icon("plus")} Compte</button><button class="btn primary" data-action="import">${icon("upload")} Importer un relevé</button></div>
   </header>
-  <section class="card insight">
-    <div class="insight-head">${icon("link", 16)} Connexion automatique aux banques : prochaine étape</div>
-    <p class="insight-main">Aujourd'hui, les comptes se mettent à jour en important le relevé CSV (quelques secondes par mois). La synchronisation automatique passera par un agrégateur agréé (DSP2 : Powens, Bridge ou Enable Banking), en lecture seule, environ 4 fois par jour, avec un renouvellement du consentement tous les 180 jours.</p>
-  </section>
+  ${bankCard(bank)}
   ${d.accounts.length ? `<section class="card"><div class="table-wrap"><table class="table accounts-table">
     <colgroup><col style="width:30%"><col style="width:14%"><col style="width:20%"><col style="width:18%"><col></colgroup>
     <thead><tr><th>Compte</th><th class="r">Valeur</th><th>Source</th><th>Mise à jour</th><th></th></tr></thead>
@@ -862,6 +862,155 @@ async function renderAccounts() {
   ${d.imports.length ? `<section class="card"><div class="card-head"><h2>Derniers imports</h2></div><div class="table-wrap"><table class="table"><thead><tr><th>Fichier</th><th>Compte</th><th>Période</th><th class="r">Ajoutées</th><th class="r">Déjà présentes</th><th class="r">Date</th></tr></thead><tbody>
     ${d.imports.map((i) => `<tr><td>${icon("file", 15)} ${esc(i.filename || "—")}<div class="hint">${esc(i.format)}</div></td><td>${esc(i.account_name)}</td><td class="muted">${esc(shortDate(i.date_min))} → ${esc(shortDate(i.date_max))}</td><td class="r">${NF0.format(i.added)}</td><td class="r muted">${NF0.format(i.duplicates)}</td><td class="r muted">${esc(relTime(i.created_at))}</td></tr>`).join("")}
   </tbody></table></div></section>` : ""}`;
+  const params = state.params || new URLSearchParams();
+  if (params.get("banque_erreur")) toast(params.get("banque_erreur"), "error");
+  if (params.get("banque")) openBankMap(Number(params.get("banque")));
+  if (params.has("banque") || params.has("banque_erreur")) { history.replaceState(null, "", "#/comptes"); state.params = new URLSearchParams(); }
+}
+
+// ---------------------------------------------------------------- connexion automatique (Enable Banking)
+function bankCard(b) {
+  if (!b.configured) return `<section class="card insight">
+    <div class="insight-head">${icon("link", 16)} Connexion automatique aux banques</div>
+    <p class="insight-main">Relie La Banque Postale, le Crédit Agricole ou Revolut : les opérations et les soldes arrivent tout seuls, en lecture seule, via Enable Banking (agrégateur agréé DSP2, gratuit pour tes propres comptes). Mise en place : une dizaine de minutes.</p>
+    <div class="actions"><button class="btn primary" data-action="bank-setup">${icon("link")} Configurer la connexion</button></div>
+  </section>`;
+  return `<section class="card">
+    <div class="card-head"><h2>Connexion automatique <span class="sub">Enable Banking · lecture seule</span></h2>
+      <div class="actions"><button class="btn small" data-action="bank-sync">${icon("repeat", 15)} Synchroniser</button><button class="btn small primary" data-action="bank-add">${icon("plus", 15)} Ajouter une banque</button><button class="btn ghost icon-only" data-action="bank-setup" aria-label="Réglages de la connexion">${icon("sliders", 16)}</button></div></div>
+    ${b.links.length ? `<div class="list">${b.links.map(bankLinkRow).join("")}</div>` : '<p class="muted">Aucune banque reliée pour l\'instant : « Ajouter une banque ».</p>'}
+    <div class="hint">Synchronisation à l'ouverture de l'application puis toutes les 6 heures tant qu'elle reste ouverte. Accord à renouveler auprès de la banque au plus tous les 180 jours.</div>
+  </section>`;
+}
+function bankLinkRow(l) {
+  const status = l.status === "actif" ? `<span class="badge good">${icon("check", 12)} Active${l.valid_until ? ` jusqu'au ${esc(shortDate(l.valid_until))}` : ""}</span>`
+    : l.status === "expire" ? `<span class="badge over">${icon("alert", 12)} Accord expiré</span>`
+    : l.status === "erreur" ? `<span class="badge over">${icon("alert", 12)} Erreur</span>`
+    : `<span class="badge warning">${icon("alert", 12)} Connexion inachevée</span>`;
+  const accounts = l.accounts.map((a) => `${esc(a.name)} ${a.iban_masked ? `<span class="muted">${esc(a.iban_masked)}</span>` : ""} → ${a.account_name ? `<b>${esc(a.account_name)}</b>` : '<span class="muted">non suivi</span>'}`).join("<br>");
+  return `<div class="list-row" style="align-items:flex-start">
+    <div class="avatar">${icon("bank", 18)}</div>
+    <div class="grow"><div class="bank-title"><b>${esc(l.bank)}</b>${status}</div>
+      <div class="meta" style="white-space:normal;margin-top:4px">${accounts || "Aucun compte"}</div>
+      ${l.last_error ? `<div class="hint bad">${esc(l.last_error)}</div>` : ""}
+      <div class="hint">${l.last_sync ? `Synchronisée ${esc(relTime(l.last_sync))}` : "Pas encore synchronisée"}</div></div>
+    <div class="actions">${l.status !== "actif" ? `<button class="btn small" data-action="bank-reconnect" data-id="${l.id}">${icon("link", 15)} Reconnecter</button>` : ""}
+      ${l.accounts.length ? `<button class="btn small ghost" data-action="bank-map" data-id="${l.id}">Comptes suivis</button>` : ""}
+      <button class="btn ghost icon-only" data-action="bank-remove" data-id="${l.id}" aria-label="Retirer ${esc(l.bank)}">${icon("trash", 16)}</button></div>
+  </div>`;
+}
+function openBankSetup() {
+  const b = state.bank;
+  const dlg = openModal({
+    title: "Connexion automatique",
+    wide: true,
+    body: `
+      <div class="note">${icon("info")}<span>Enable Banking est un agrégateur agréé (DSP2) : il lit tes comptes <b>en lecture seule</b>, avec ton accord donné sur le site de ta banque. Son mode « restreint » est <b>gratuit pour un usage personnel</b> et ne donne accès qu'aux comptes que tu relies toi-même. Les données passent par Enable Banking puis sont enregistrées sur cet ordinateur.</span></div>
+      <ol class="steps">
+        <li>Crée un compte sur <a href="${esc(b.control_panel)}" target="_blank" rel="noopener">enablebanking.com</a>, puis une application de type <b>Production</b>.</li>
+        <li>Dans les adresses de redirection (« Redirect URLs »), mets exactement <code>${esc(b.redirect_url)}</code> <button type="button" class="link-btn" data-copy="${esc(b.redirect_url)}">Copier</button>. Si le panneau refuse une adresse en http, mets la même en https : tu colleras alors l'adresse de retour à la main (c'est prévu).</li>
+        <li>Laisse le panneau créer la clé dans le navigateur et <b>télécharge le fichier .pem</b>.</li>
+        <li>Active le mode gratuit avec « Activate by linking accounts » : relie tes comptes (La Banque Postale, Crédit Agricole, Revolut).</li>
+        <li>Reviens ici : colle l'identifiant de l'application et dépose le fichier .pem.</li>
+      </ol>
+      <div class="form-grid">
+        <label class="field"><span>Identifiant de l'application (Application ID)</span><input class="input" name="app_id" value="${esc(b.app_id)}" required autocomplete="off"></label>
+        <label class="field"><span>Clé privée (.pem)</span><input class="input" type="file" name="pem" accept=".pem,.key,text/plain"><small>${b.configured ? "Déjà enregistrée : laisse vide pour la garder" : "Fichier téléchargé à l'étape 3"}</small></label>
+        <label class="field"><span>Adresse de retour</span><input class="input" name="redirect_url" value="${esc(b.redirect_url)}"><small>Identique à celle déclarée chez Enable Banking</small></label>
+      </div>
+      <div class="note">${icon("lock")}<span>La clé reste sur cet ordinateur (<code>${esc(state.meta.data_dir)}/enablebanking.pem</code>, lisible par toi seul) et n'est jamais affichée.</span></div>`,
+    foot: `${b.configured ? `<button type="button" class="btn danger left" data-forget>${icon("trash", 16)} Oublier la configuration</button>` : ""}<button type="submit" class="btn primary">${icon("check")} Enregistrer et tester</button>`,
+    onSubmit: async (form, d) => {
+      const body = { app_id: form.app_id.value.trim(), redirect_url: form.redirect_url.value.trim() };
+      const file = form.pem.files[0];
+      if (file) body.private_key = await file.text();
+      const r = await api("/api/banques/config", { method: "POST", body });
+      d.close();
+      if (r.ok) toast(`Connexion prête : application « ${r.application?.name || "Enable Banking"} »`);
+      else toast(`Configuration enregistrée, mais le test a échoué : ${r.message}`, "error");
+      renderPage(false);
+    },
+  });
+  $("[data-forget]", dlg)?.addEventListener("click", async () => {
+    dlg.close();
+    if (await confirmBox("Oublier l'identifiant et supprimer la clé privée de cet ordinateur ? Les banques reliées ne se synchroniseront plus.", { ok: "Oublier", danger: true })) {
+      await api("/api/banques/config", { method: "DELETE" }).catch(fail); toast("Configuration supprimée"); renderPage(false);
+    }
+  });
+}
+const COUNTRIES = [["FR", "France"], ["LT", "Lituanie (Revolut)"], ["BE", "Belgique"], ["DE", "Allemagne"], ["ES", "Espagne"], ["IT", "Italie"], ["LU", "Luxembourg"], ["NL", "Pays-Bas"], ["PT", "Portugal"], ["IE", "Irlande"]];
+function openBankAdd(link = null) {
+  const dlg = openModal({
+    title: link ? `Reconnecter ${link.bank}` : "Ajouter une banque",
+    wide: true,
+    body: `
+      <div class="filters">
+        <select class="input" name="country" aria-label="Pays de la banque">${selectOptions(COUNTRIES, link?.country || "FR")}</select>
+        <label class="search"><span class="sr-only">Chercher une banque</span>${icon("search", 16)}<input class="input" name="q" value="${esc(link?.bank || "")}" placeholder="La Banque Postale, Crédit Agricole, Revolut…" autocomplete="off"></label>
+      </div>
+      <div class="bank-list" id="bank-list"><div class="loading">Chargement des banques…</div></div>
+      <div class="note">${icon("info")}<span>Tu vas passer sur le site de ta banque pour donner ton accord (lecture seule), puis revenir ici. Crédit Agricole : choisis ta caisse régionale, la validation se fait dans l'application Ma Banque. Si Revolut n'apparaît pas en France, essaie Lituanie.</span></div>
+      <details><summary class="muted" style="cursor:pointer">La banque t'a renvoyé vers une page qui ne s'affiche pas ?</summary>
+        <div class="filters" style="margin-top:10px"><input class="input" name="pasted" placeholder="Colle ici l'adresse complète de cette page (…?code=…&state=…)" style="flex:1 1 320px;width:auto"><button type="button" class="btn" data-paste>${icon("check", 15)} Valider</button></div>
+      </details>`,
+  });
+  const listBox = $("#bank-list", dlg), country = $('[name="country"]', dlg), q = $('[name="q"]', dlg);
+  let banks = [];
+  const norm = (x) => x.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+  const draw = () => {
+    const needle = norm(q.value.trim());
+    const shown = banks.filter((b) => !needle || norm(b.name).includes(needle)).slice(0, 60);
+    listBox.innerHTML = shown.length ? shown.map((b) => `<button type="button" class="bank-item" data-name="${esc(b.name)}" data-country="${esc(b.country)}" data-validity="${b.max_validity || ""}">${icon("bank", 16)}<span>${esc(b.name)}</span>${b.beta ? '<span class="badge">bêta</span>' : ""}</button>`).join("")
+      : '<p class="muted">Aucune banque ne correspond.</p>';
+  };
+  const load = async () => {
+    listBox.innerHTML = '<div class="loading">Chargement des banques…</div>';
+    try { banks = (await api(`/api/banques/aspsps?country=${country.value}`)).filter((b) => b.personal); draw(); }
+    catch (err) { listBox.innerHTML = `<div class="note error">${icon("alert")}<span>${esc(err.message)}</span></div>`; }
+  };
+  country.addEventListener("change", load);
+  q.addEventListener("input", draw);
+  listBox.addEventListener("click", async (e) => {
+    const btn = e.target.closest(".bank-item");
+    if (!btn) return;
+    btn.disabled = true;
+    try {
+      const r = await api("/api/banques/connexion", { method: "POST", body: { name: btn.dataset.name, country: btn.dataset.country, link_id: link?.id || null, max_validity: Number(btn.dataset.validity) || null } });
+      location.href = r.url;
+    } catch (err) { btn.disabled = false; fail(err); }
+  });
+  $("[data-paste]", dlg).addEventListener("click", async () => {
+    try {
+      const r = await api("/api/banques/retour", { method: "POST", body: { url: $('[name="pasted"]', dlg).value } });
+      dlg.close(); await openBankMap(r.link_id);
+    } catch (err) { fail(err); }
+  });
+  load();
+}
+async function openBankMap(linkId) {
+  state.bank = await api("/api/banques");
+  const link = state.bank.links.find((l) => l.id === linkId);
+  if (!link) return toast("Connexion introuvable : recommence depuis « Ajouter une banque ».", "error");
+  if (!link.accounts.length) return toast(`${link.bank} n'a renvoyé aucun compte : vérifie que le compte est bien relié dans le panneau Enable Banking.`, "error");
+  await loadMeta();
+  openModal({
+    title: `Comptes ${link.bank}`,
+    body: `<p class="muted" style="margin:0">Choisis où ranger chaque compte. Pour un compte que tu importais déjà par relevé, choisis-le : les opérations déjà présentes ne seront pas doublées.</p>
+      ${link.accounts.map((a) => `<label class="field"><span><b>${esc(a.name)}</b> <span class="muted">${esc(a.iban_masked || "")}</span></span>
+        <select class="input" data-uid="${esc(a.uid)}">
+          <option value="new" ${a.account_id ? "" : "selected"}>＋ Nouveau compte « ${esc(a.name)} »</option>
+          ${state.meta.accounts.map((x) => `<option value="${x.id}" ${x.id === a.account_id ? "selected" : ""}>${esc(x.name)}${x.institution ? ` (${esc(x.institution)})` : ""}</option>`).join("")}
+          <option value="none">Ne pas suivre ce compte</option></select></label>`).join("")}`,
+    foot: `<button type="submit" class="btn primary">${icon("check")} Enregistrer et synchroniser</button>`,
+    onSubmit: async (form, d) => {
+      const accounts = $$("select[data-uid]", form).map((sel) => ({ uid: sel.dataset.uid, account_id: sel.value }));
+      const r = await api("/api/banques/comptes", { method: "POST", body: { link_id: linkId, accounts } });
+      d.close();
+      if (r.errors?.length) toast(r.errors[0].error, "error");
+      else toast(`${link.bank} synchronisée : ${NF0.format(r.added)} opération${r.added > 1 ? "s" : ""} ajoutée${r.added > 1 ? "s" : ""}`);
+      state.month = null; await refresh();
+    },
+  });
 }
 
 // ====================================================================== page : réglages
@@ -976,9 +1125,15 @@ function openImport(accountId = null) {
   function step1(error = "") {
     box.innerHTML = `
       ${error ? `<div class="note error">${icon("alert")}<span>${esc(error)}</span></div>` : ""}
-      <label class="dropzone" id="drop">${icon("upload", 30)}<strong>Dépose ton relevé CSV ici</strong><span class="muted">ou clique pour choisir le fichier</span>
-        <input type="file" accept=".csv,.txt,text/csv,text/plain" hidden id="imp-file"></label>
-      <div class="note">${icon("info")}<span>Dans l'espace client de ta banque : liste des opérations du compte → « Exporter » / « Télécharger » → format CSV. Le format est reconnu tout seul (modèles d'export de Boursorama, Crédit Agricole, Société Générale, Caisse d'Épargne, Banque Populaire, La Banque Postale, Fortuneo, LCL, Revolut, N26…) ; si une colonne est mal lue, tu pourras la corriger. Les opérations déjà importées sont ignorées.</span></div>
+      <label class="dropzone" id="drop">${icon("upload", 30)}<strong>Dépose ton relevé ici (CSV, Excel ou OFX)</strong><span class="muted">ou clique pour choisir le fichier</span>
+        <input type="file" accept=".csv,.tsv,.txt,.xlsx,.ofx,.qfx,text/csv,text/plain" hidden id="imp-file"></label>
+      <div class="note">${icon("info")}<span>Formats lus : CSV, TSV, Excel (.xlsx) et OFX. Le format de la banque est reconnu tout seul ; si une colonne est mal lue, tu pourras la corriger. Les opérations déjà importées sont ignorées.</span></div>
+      <div class="bank-help">
+        <details><summary>Crédit Agricole</summary><p>Menu <b>Documents</b> → « Télécharger l'historique des opérations » → coche le compte → format <b>CSV, Excel ou OFX</b> (les trois sont lus). Selon la caisse régionale, 6 à 12 mois d'historique ; les intitulés peuvent varier d'une caisse à l'autre.</p></details>
+        <details><summary>La Banque Postale</summary><p>Page du compte → <b>« Télécharger le détail »</b> → format <b>CSV, TSV ou OFX</b>. Jusqu'à 6 mois d'historique.</p></details>
+        <details><summary>Revolut</summary><p>Dans l'application : ton compte → <b>Relevé</b> → format <b>Excel</b> (le fichier obtenu est un CSV) → choisis la période. Les opérations d'épargne et des autres devises sont écartées, avec un message.</p></details>
+        <details><summary>Autre banque</summary><p>Liste des opérations du compte → « Exporter » ou « Télécharger » → CSV ou OFX.</p></details>
+      </div>
       <div class="note">${icon("lock")}<span>Le fichier est lu par l'application, sur cet ordinateur. Rien n'est envoyé sur internet.</span></div>`;
     foot.innerHTML = '<button type="button" class="btn" data-close-imp>Annuler</button>';
     $("[data-close-imp]", dlg).addEventListener("click", () => dlg.close());
@@ -1021,6 +1176,7 @@ function openImport(accountId = null) {
         ${p.new !== null ? `<span class="pill ${p.new ? "sec" : ""}">${NF0.format(p.new)} nouvelles · ${NF0.format(p.duplicates)} déjà présentes</span>` : ""}
       </div>
       ${p.warnings.map((w) => `<div class="note warn">${icon("alert")}<span>${esc(w)}</span></div>`).join("")}
+      ${(p.notes || []).map((n) => `<div class="note">${icon("info")}<span>${esc(n)}</span></div>`).join("")}
       <details ${p.warnings.length ? "open" : ""}><summary class="muted" style="cursor:pointer">Colonnes reconnues (${esc(p.encoding)}, séparateur ${esc(p.delimiter)}${p.skipped ? `, ${p.skipped} ligne${p.skipped > 1 ? "s" : ""} ignorée${p.skipped > 1 ? "s" : ""}` : ""})</summary>
         <div class="mapping" style="margin-top:12px">
           ${mappingSelect("date", "Date")}${mappingSelect("label", "Libellé")}${mappingSelect("label_extra", "Détail du libellé")}
@@ -1262,6 +1418,25 @@ const ACTIONS = {
       await api(`/api/holdings/${h.id}`, { method: "DELETE" }); toast("Ligne supprimée"); refresh();
     }
   },
+  "bank-setup": () => openBankSetup(),
+  "bank-add": () => openBankAdd(),
+  "bank-reconnect": (el) => openBankAdd(state.bank.links.find((l) => l.id === Number(el.dataset.id))),
+  "bank-map": (el) => openBankMap(Number(el.dataset.id)),
+  "bank-sync": async (el) => {
+    el.disabled = true;
+    try {
+      const r = await api("/api/banques/synchroniser", { method: "POST", body: {} });
+      if (r.errors?.length) toast(`${r.errors[0].bank} : ${r.errors[0].error}`, "error");
+      else toast(`Synchronisation terminée : ${NF0.format(r.added)} nouvelle${r.added > 1 ? "s" : ""} opération${r.added > 1 ? "s" : ""}`);
+    } finally { el.disabled = false; }
+    await refresh();
+  },
+  "bank-remove": async (el) => {
+    const l = state.bank.links.find((x) => x.id === Number(el.dataset.id));
+    if (await confirmBox(`Retirer la connexion à ${esc(l.bank)} ? Les comptes et opérations déjà importés restent.`, { ok: "Retirer", danger: true })) {
+      await api(`/api/banques/liens/${l.id}`, { method: "DELETE" }); toast("Connexion retirée"); refresh();
+    }
+  },
   "new-goal": () => openGoal(),
   "edit-goal": (el) => openGoal(el.dataset.id),
   "delete-goal": async (el) => {
@@ -1304,6 +1479,8 @@ const INPUTS = {
   "budget-sum": updateSums,
 };
 document.addEventListener("click", (e) => {
+  const copy = e.target.closest("[data-copy]");
+  if (copy) { navigator.clipboard?.writeText(copy.dataset.copy).then(() => toast("Adresse copiée")).catch(() => {}); return; }
   const el = e.target.closest("[data-action]");
   if (!el || el.disabled) return;
   const fn = ACTIONS[el.dataset.action];

@@ -44,6 +44,8 @@ DEFAULT_SETTINGS = {
     "taux_retrait": 4.0,             # % par an, indépendance financière
     "allocation_cible": {"actions": 50, "obligations": 15, "epargne": 20, "crypto": 5, "immobilier": 0,
                          "liquidites": 10, "autres": 0},
+    "eb_app_id": "",                 # connexion automatique Enable Banking (la clé est dans un fichier à part)
+    "eb_redirect_url": "",
 }
 
 
@@ -230,7 +232,7 @@ def import_rows(con: sqlite3.Connection, account_id: int, rows: list[Row], *, fi
     added = 0
     stamp = now_iso()
     for r in rows:
-        key = dedupe_key(r.date, r.amount_cents, r.label)
+        key = r.key or dedupe_key(r.date, r.amount_cents, r.label)
         seen[key] += 1
         if seen[key] <= existing.get(key, 0):
             continue
@@ -469,9 +471,9 @@ def delete_goal(con: sqlite3.Connection, goal_id: int) -> None:
 # --------------------------------------------------------------------------- sauvegarde
 def export_all(con: sqlite3.Connection) -> dict:
     from patrimoine import __version__
-    from patrimoine.db import TABLES
+    from patrimoine.db import BACKUP_TABLES
     return {"application": "patrimoine", "version": __version__, "exported_at": now_iso(),
-            "tables": {t: [dict(r) for r in con.execute(f"SELECT * FROM {t}")] for t in TABLES}}
+            "tables": {t: [dict(r) for r in con.execute(f"SELECT * FROM {t}")] for t in BACKUP_TABLES}}
 
 
 def wipe(con: sqlite3.Connection) -> None:
@@ -483,12 +485,12 @@ def wipe(con: sqlite3.Connection) -> None:
 
 
 def restore_all(con: sqlite3.Connection, data: dict) -> dict:
-    from patrimoine.db import TABLES
+    from patrimoine.db import BACKUP_TABLES
     if not isinstance(data, dict) or data.get("application") != "patrimoine" or "tables" not in data:
         raise ValueError("Ce fichier n'est pas une sauvegarde de Patrimoine.")
     wipe(con)
     counts = {}
-    for t in TABLES:   # ordre des tables : les comptes avant ce qui en dépend
+    for t in BACKUP_TABLES:   # ordre des tables : les comptes avant ce qui en dépend
         rows = data["tables"].get(t) or []
         columns = [r[1] for r in con.execute(f"PRAGMA table_info({t})")]
         for row in rows:

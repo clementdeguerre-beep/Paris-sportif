@@ -1,0 +1,454 @@
+"""Connexion automatique aux banques par Enable Banking (DSP2, lecture seule).
+
+Le mode « restricted production » d'Enable Banking est gratuit pour un usage personnel et non
+commercial : l'application n'accède qu'aux comptes que l'on a soi-même reliés dans le panneau
+d'Enable Banking (https://enablebanking.com/cp/applications).
+
+Déroulé :
+1. dans le panneau, l'utilisateur crée une application « Production », y déclare l'adresse de
+   retour et télécharge la clé privée (.pem) ; il relie ses comptes pour activer le mode gratuit ;
+2. dans Patrimoine, il saisit l'identifiant de l'application et dépose la clé ;
+3. « Ajouter une banque » : POST /auth donne l'adresse de la banque, où l'utilisateur s'identifie ;
+4. la banque renvoie vers l'adresse de retour avec `?code=…&state=…` ; POST /sessions ouvre une
+   session (jusqu'à 180 jours selon la banque) et liste les comptes ;
+5. synchronisation : GET /accounts/{uid}/balances et /accounts/{uid}/transactions
+   (pages successives avec `continuation_key`). Seules les opérations comptabilisées (BOOK)
+   sont gardées : les opérations en attente peuvent encore changer.
+
+Authentification : jeton JWT RS256 signé avec la clé privée ; en-tête `kid` = identifiant de
+l'application ; `iss` = enablebanking.com, `aud` = api.enablebanking.com, durée de vie d'une heure
+(24 h au plus acceptées). La clé reste dans le dossier de données (droits 600) et n'est jamais
+renvoyée à l'interface.
+"""
+from __future__ import annotations
+
+import os
+import secrets
+import sqlite3
+import time
+from collections import defaultdict
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+import httpx
+import jwt
+
+from patrimoine import config, store
+from patrimoine.importers.csvbank import Row
+from patrimoine.textutil import clean_spaces, normalize
+
+# PATRIMOINE_EB_API : autre adresse d'API (essais contre une fausse API locale)
+API = os.environ.get("PATRIMOINE_EB_API") or "https://api.enablebanking.com"
+CONTROL_PANEL = "https://enablebanking.com/cp/applications"
+SYNC_EVERY = timedelta(hours=6)          # les banques limitent les consultations sans l'utilisateur à 4 par jour
+FIRST_SYNC_DAYS = 365                    # la banque renvoie ce qu'elle a (souvent 90 jours au moins)
+# solde préféré : comptabilisé du moment, puis comptabilisé de clôture, puis disponible…
+BALANCE_ORDER = ["ITBD", "CLBD", "ITAV", "XPCD", "CLAV", "OPBD", "OTHR", "INFO", "PRCD"]
+ACCOUNT_KIND = {"SVGS": "epargne", "CACC": "courant", "CARD": "courant", "TRAN": "courant", "LOAN": "credit"}
+
+
+class BankError(Exception):
+    """Erreur affichée telle quelle à l'utilisateur."""
+
+
+def default_redirect() -> str:
+    return f"http://localhost:{config.PORT}/api/banques/retour"
+
+
+def key_path() -> Path:
+    return config.data_dir() / "enablebanking.pem"
+
+
+def now_utc() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+# --------------------------------------------------------------------------- client HTTP
+class Client:
+    def __init__(self, app_id: str, private_key: str, http: httpx.Client | None = None, base: str | None = None):
+        self.app_id = app_id.strip()
+        self.key = private_key
+        self.base = (base or API).rstrip("/")
+        self.http = http or httpx.Client(timeout=40)
+        self._token: str | None = None
+        self._exp = 0
+
+    def token(self) -> str:
+        now = int(time.time())
+        if not self._token or now > self._exp - 60:
+            self._exp = now + 3600
+            self._token = jwt.encode({"iss": "enablebanking.com", "aud": "api.enablebanking.com",
+                                      "iat": now, "exp": self._exp},
+                                     self.key, algorithm="RS256", headers={"kid": self.app_id})
+        return self._token
+
+    def request(self, method: str, path: str, *, params: dict | None = None, json: dict | None = None) -> dict:
+        try:
+            r = self.http.request(method, self.base + path, params=params, json=json,
+                                  headers={"Authorization": f"Bearer {self.token()}"})
+        except httpx.HTTPError as exc:
+            raise BankError(f"Enable Banking injoignable ({exc.__class__.__name__}) : vérifie la connexion "
+                            "internet et réessaie.") from exc
+        if r.status_code >= 400:
+            raise BankError(error_message(r.status_code, r))
+        if not r.content:
+            return {}
+        return r.json()
+
+    # appels de l'API
+    def application(self) -> dict:
+        return self.request("GET", "/application")
+
+    def aspsps(self, country: str) -> list[dict]:
+        return self.request("GET", "/aspsps", params={"country": country.upper()}).get("aspsps", [])
+
+    def start_auth(self, name: str, country: str, redirect_url: str, state: str, valid_until: str) -> dict:
+        return self.request("POST", "/auth", json={
+            "access": {"valid_until": valid_until}, "aspsp": {"name": name, "country": country},
+            "state": state, "redirect_url": redirect_url, "psu_type": "personal"})
+
+    def create_session(self, code: str) -> dict:
+        return self.request("POST", "/sessions", json={"code": code})
+
+    def delete_session(self, session_id: str) -> None:
+        self.request("DELETE", f"/sessions/{session_id}")
+
+    def balances(self, uid: str) -> list[dict]:
+        return self.request("GET", f"/accounts/{uid}/balances").get("balances", [])
+
+    def transactions(self, uid: str, date_from: str) -> list[dict]:
+        out: list[dict] = []
+        params: dict = {"date_from": date_from}
+        for _ in range(100):                         # garde-fou contre une pagination sans fin
+            page = self.request("GET", f"/accounts/{uid}/transactions", params=params)
+            out += page.get("transactions") or []
+            key = page.get("continuation_key")
+            if not key:
+                break
+            params = {"date_from": date_from, "continuation_key": key}
+        return out
+
+
+def error_message(status: int, response) -> str:
+    detail = ""
+    try:
+        data = response.json()
+        detail = data.get("message") or data.get("detail") or data.get("error") or ""
+        if isinstance(detail, (dict, list)):
+            detail = str(detail)
+    except ValueError:
+        detail = (response.text or "")[:200]
+    if status == 401:
+        return ("Enable Banking refuse l'identification : vérifie l'identifiant de l'application et la clé privée "
+                f"(.pem) téléchargée à sa création. {detail}").strip()
+    if status == 429:
+        return ("La banque limite le nombre de consultations (4 par jour sans toi) : réessaie plus tard. "
+                f"{detail}").strip()
+    if status == 403:
+        return ("Accès refusé : en mode gratuit, seuls les comptes reliés dans le panneau Enable Banking sont "
+                f"accessibles, et l'autorisation a peut-être expiré. {detail}").strip()
+    return f"Enable Banking a répondu {status} : {detail or 'erreur inconnue'}."
+
+
+# --------------------------------------------------------------------------- configuration
+def configured(con: sqlite3.Connection) -> bool:
+    return bool(store.get_settings(con).get("eb_app_id")) and key_path().exists()
+
+
+def save_credentials(con: sqlite3.Connection, app_id: str, private_key: str | None, redirect_url: str) -> None:
+    app_id = app_id.strip()
+    if not app_id:
+        raise BankError("Indique l'identifiant de l'application (Application ID).")
+    redirect_url = redirect_url.strip() or default_redirect()
+    if not redirect_url.startswith(("http://", "https://")):
+        raise BankError("L'adresse de retour doit commencer par http:// ou https://.")
+    if private_key:
+        private_key = private_key.strip() + "\n"
+        try:
+            jwt.encode({"test": 1}, private_key, algorithm="RS256")
+        except Exception as exc:
+            raise BankError("Cette clé privée n'est pas lisible : dépose le fichier .pem téléchargé lors de la "
+                            "création de l'application.") from exc
+        path = key_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(private_key)
+        os.chmod(path, 0o600)
+    elif not key_path().exists():
+        raise BankError("Dépose la clé privée (.pem) de l'application.")
+    store.set_settings(con, {"eb_app_id": app_id, "eb_redirect_url": redirect_url})
+
+
+def forget_credentials(con: sqlite3.Connection) -> None:
+    key_path().unlink(missing_ok=True)
+    store.set_settings(con, {"eb_app_id": "", "eb_redirect_url": ""})
+
+
+def client_for(con: sqlite3.Connection, http: httpx.Client | None = None) -> Client:
+    s = store.get_settings(con)
+    if not s.get("eb_app_id") or not key_path().exists():
+        raise BankError("Connexion automatique pas encore configurée.")
+    return Client(s["eb_app_id"], key_path().read_text(encoding="utf-8"), http=http)
+
+
+def redirect_url(con: sqlite3.Connection) -> str:
+    return store.get_settings(con).get("eb_redirect_url") or default_redirect()
+
+
+# --------------------------------------------------------------------------- liens avec les banques
+def start(con: sqlite3.Connection, client: Client, name: str, country: str, *, link_id: int | None = None,
+          max_validity_s: int | None = None) -> str:
+    """Prépare l'autorisation et renvoie l'adresse de la banque où l'utilisateur doit s'identifier."""
+    state = secrets.token_urlsafe(24)
+    days = 180
+    if max_validity_s:
+        days = max(1, min(days, int(max_validity_s // 86400)))
+    valid_until = (now_utc() + timedelta(days=days) - timedelta(hours=1)).isoformat(timespec="seconds")
+    res = client.start_auth(name, country, redirect_url(con), state, valid_until)
+    if not res.get("url"):
+        raise BankError("Enable Banking n'a pas donné d'adresse de connexion.")
+    if link_id:
+        con.execute("UPDATE bank_links SET state = ?, status = 'reconnexion', last_error = NULL WHERE id = ?",
+                    (state, link_id))
+    else:
+        con.execute("INSERT INTO bank_links(provider, aspsp_name, aspsp_country, state, status, created_at) "
+                    "VALUES ('enablebanking', ?, ?, ?, 'en_attente', ?)", (name, country.upper(), state, store.now_iso()))
+    con.commit()
+    return res["url"]
+
+
+def code_from_url(url: str) -> tuple[str, str]:
+    """Code et état lus dans l'adresse de retour collée par l'utilisateur."""
+    query = parse_qs(urlparse(url.strip()).query)
+    code, state = (query.get("code") or [""])[0], (query.get("state") or [""])[0]
+    if query.get("error"):
+        raise BankError("La banque a refusé ou annulé l'autorisation : "
+                        f"{(query.get('error_description') or query['error'])[0]}")
+    if not code or not state:
+        raise BankError("Cette adresse ne contient pas de code d'autorisation (paramètres code et state).")
+    return code, state
+
+
+def complete(con: sqlite3.Connection, client: Client, code: str, state: str) -> int:
+    """Ouvre la session à partir du code renvoyé par la banque ; renvoie le numéro du lien."""
+    link = con.execute("SELECT * FROM bank_links WHERE state = ?", (state,)).fetchone()
+    if link is None:
+        raise BankError("Demande de connexion inconnue ou déjà utilisée : recommence depuis « Ajouter une banque ».")
+    session = client.create_session(code)
+    session_id = session.get("session_id")
+    if not session_id:
+        raise BankError("Enable Banking n'a pas ouvert de session.")
+    valid_until = (session.get("access") or {}).get("valid_until")
+    old_session = link["session_id"]
+    con.execute("UPDATE bank_links SET session_id = ?, valid_until = ?, status = 'actif', state = NULL, "
+                "last_error = NULL WHERE id = ?", (session_id, valid_until, link["id"]))
+    # les identifiants de compte changent à chaque session : on retrouve les comptes suivis par leur IBAN
+    previous = {r["iban"]: r["account_id"] for r in con.execute(
+        "SELECT iban, account_id FROM bank_accounts WHERE iban != '' AND account_id IS NOT NULL")}
+    con.execute("DELETE FROM bank_accounts WHERE link_id = ?", (link["id"],))
+    for acc in session.get("accounts") or []:
+        uid = acc.get("uid")
+        if not uid:
+            continue
+        iban = ((acc.get("account_id") or {}).get("iban") or "").replace(" ", "")
+        name = clean_spaces(acc.get("name") or acc.get("product") or acc.get("details") or "") or "Compte"
+        con.execute("INSERT OR REPLACE INTO bank_accounts(uid, link_id, account_id, name, iban, currency, kind, "
+                    "created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (uid, link["id"], previous.get(iban) if iban else None, name, iban,
+                     (acc.get("currency") or "EUR").upper(), ACCOUNT_KIND.get(acc.get("cash_account_type") or "", "courant"),
+                     store.now_iso()))
+    con.commit()
+    if old_session and old_session != session_id:
+        try:
+            client.delete_session(old_session)
+        except BankError:
+            pass
+    return link["id"]
+
+
+def map_accounts(con: sqlite3.Connection, choices: list[dict]) -> None:
+    """Relie chaque compte bancaire à un compte de Patrimoine (existant, nouveau ou aucun)."""
+    for c in choices:
+        ba = con.execute("SELECT b.*, l.aspsp_name FROM bank_accounts b JOIN bank_links l ON l.id = b.link_id "
+                         "WHERE b.uid = ?", (c["uid"],)).fetchone()
+        if ba is None:
+            raise BankError("Compte bancaire inconnu : recommence la connexion.")
+        target = c.get("account_id")
+        if target == "new":
+            target = store.create_account(con, c.get("name") or ba["name"], ba["aspsp_name"],
+                                          c.get("type") or ba["kind"], None)
+        elif target in (None, "", 0, "0", "none"):
+            target = None
+        else:
+            target = int(target)
+            store.get_account(con, target)
+        con.execute("UPDATE bank_accounts SET account_id = ? WHERE uid = ?", (target, c["uid"]))
+    con.commit()
+
+
+def remove_link(con: sqlite3.Connection, link_id: int, client: Client | None = None) -> None:
+    link = con.execute("SELECT * FROM bank_links WHERE id = ?", (link_id,)).fetchone()
+    if link is None:
+        return
+    if client and link["session_id"]:
+        try:
+            client.delete_session(link["session_id"])
+        except BankError:
+            pass
+    con.execute("DELETE FROM bank_links WHERE id = ?", (link_id,))
+    con.commit()
+
+
+# --------------------------------------------------------------------------- synchronisation
+def to_row(t: dict) -> Row | None:
+    """Opération Enable Banking -> ligne d'import (None si en attente, en devise ou illisible)."""
+    if (t.get("status") or "BOOK").upper() != "BOOK":
+        return None
+    money = t.get("transaction_amount") or {}
+    try:
+        value = abs(float(str(money.get("amount", "")).replace(",", ".")))
+    except ValueError:
+        return None
+    if (money.get("currency") or "EUR").upper() != "EUR":
+        return None
+    sign = -1 if (t.get("credit_debit_indicator") or "").upper() == "DBIT" else 1
+    cents = sign * int(round(value * 100))
+    day = str(t.get("transaction_date") or t.get("booking_date") or t.get("value_date") or "")[:10]
+    try:
+        date.fromisoformat(day)
+    except ValueError:
+        return None
+    party = (t.get("creditor") if sign < 0 else t.get("debtor")) or {}
+    party_name = clean_spaces(party.get("name") if isinstance(party, dict) else "")
+    info = clean_spaces(" ".join(str(x) for x in (t.get("remittance_information") or []) if x))
+    label = info or party_name or clean_spaces(t.get("note") or "") or "(sans libellé)"
+    extra = party_name if party_name and normalize(party_name) not in normalize(label) else ""
+    ref = t.get("entry_reference") or t.get("transaction_id")
+    key = f"eb:{ref}" if ref else f"eb:{str(t.get('booking_date') or day)[:10]}|{cents}"
+    return Row(day, label, extra, cents, None, "", key=key)
+
+
+def pick_balance(balances: list[dict], today: date) -> tuple[int, date] | None:
+    by_type = {}
+    for b in balances:
+        by_type.setdefault((b.get("balance_type") or "OTHR").upper(), b)
+    for kind in BALANCE_ORDER + list(by_type):
+        b = by_type.get(kind)
+        if not b:
+            continue
+        money = b.get("balance_amount") or {}
+        try:
+            value = float(str(money.get("amount")).replace(",", "."))
+        except (TypeError, ValueError):
+            continue
+        on = today
+        if kind in ("CLBD", "CLAV", "OPBD") and b.get("reference_date"):
+            try:
+                on = min(date.fromisoformat(str(b["reference_date"])[:10]), today)
+            except ValueError:
+                pass
+        return int(round(value * 100)), on
+    return None
+
+
+def drop_overlap(con: sqlite3.Connection, account_id: int, rows: list[Row]) -> list[Row]:
+    """Écarte les opérations déjà importées par un relevé CSV/OFX (même montant, à 3 jours près)."""
+    if not rows:
+        return rows
+    days = [date.fromisoformat(r.date) for r in rows]
+    lo, hi = (min(days) - timedelta(days=3)).isoformat(), (max(days) + timedelta(days=3)).isoformat()
+    pool: dict[int, list[date]] = defaultdict(list)
+    for r in con.execute("SELECT date, amount_cents FROM transactions WHERE account_id = ? AND date BETWEEN ? AND ? "
+                         "AND dedupe_key NOT LIKE 'eb:%'", (account_id, lo, hi)):
+        pool[r["amount_cents"]].append(date.fromisoformat(r["date"]))
+    out = []
+    for r, d in zip(rows, days):
+        candidates = pool.get(r.amount_cents) or []
+        hit = next((i for i, x in enumerate(candidates) if abs((x - d).days) <= 3), None)
+        if hit is None:
+            out.append(r)
+        else:
+            candidates.pop(hit)
+    return out
+
+
+def sync_account(con: sqlite3.Connection, client: Client, ba: sqlite3.Row, today: date) -> dict:
+    account_id = ba["account_id"]
+    if ba["last_sync"]:
+        since = date.fromisoformat(ba["last_sync"][:10]) - timedelta(days=7)
+    else:
+        last = con.execute("SELECT MAX(date) FROM transactions WHERE account_id = ?", (account_id,)).fetchone()[0]
+        since = date.fromisoformat(last) - timedelta(days=3) if last else today - timedelta(days=FIRST_SYNC_DAYS)
+    rows = [r for r in (to_row(t) for t in client.transactions(ba["uid"], since.isoformat())) if r]
+    rows = drop_overlap(con, account_id, rows)
+    balance = pick_balance(client.balances(ba["uid"]), today)
+    if rows:
+        stats = store.import_rows(con, account_id, rows, filename=f"Synchronisation {ba['aspsp_name']}",
+                                  fmt="Enable Banking", balance_cents=balance[0] if balance else None,
+                                  balance_on=balance[1] if balance else None)
+    else:
+        stats = {"added": 0, "duplicates": 0, "rows": 0}
+        if balance:
+            store.set_balance(con, account_id, balance[0], balance[1])
+    con.execute("UPDATE bank_accounts SET last_sync = ? WHERE uid = ?", (store.now_iso(), ba["uid"]))
+    con.commit()
+    return {"account_id": account_id, "name": ba["name"], "added": stats["added"],
+            "balance": store.euros(balance[0]) if balance else None}
+
+
+def sync(con: sqlite3.Connection, client: Client, *, link_id: int | None = None, today: date | None = None) -> dict:
+    today = today or date.today()
+    sql = "SELECT * FROM bank_links WHERE status IN ('actif', 'erreur')"
+    links = con.execute(sql + (" AND id = ?" if link_id else ""), (link_id,) if link_id else ()).fetchall()
+    done, errors = [], []
+    for link in links:
+        if link["valid_until"] and link["valid_until"] < now_utc().isoformat():
+            con.execute("UPDATE bank_links SET status = 'expire' WHERE id = ?", (link["id"],))
+            errors.append({"bank": link["aspsp_name"], "error": "Autorisation expirée : reconnecte la banque."})
+            continue
+        accounts = con.execute("SELECT b.*, l.aspsp_name FROM bank_accounts b JOIN bank_links l ON l.id = b.link_id "
+                               "WHERE b.link_id = ? AND b.account_id IS NOT NULL", (link["id"],)).fetchall()
+        try:
+            for ba in accounts:
+                done.append(sync_account(con, client, ba, today))
+            con.execute("UPDATE bank_links SET status = 'actif', last_sync = ?, last_error = NULL WHERE id = ?",
+                        (store.now_iso(), link["id"]))
+        except BankError as exc:
+            con.execute("UPDATE bank_links SET status = 'erreur', last_error = ? WHERE id = ?", (str(exc), link["id"]))
+            errors.append({"bank": link["aspsp_name"], "error": str(exc)})
+        con.commit()
+    return {"accounts": done, "errors": errors, "added": sum(a["added"] for a in done)}
+
+
+def due(con: sqlite3.Connection) -> bool:
+    """Une synchronisation automatique est-elle due (dernière il y a plus de 6 heures) ?"""
+    if not configured(con):
+        return False
+    limit = (datetime.now() - SYNC_EVERY).isoformat(timespec="seconds")
+    return con.execute("SELECT COUNT(*) FROM bank_links WHERE status = 'actif' AND (last_sync IS NULL OR last_sync < ?)",
+                       (limit,)).fetchone()[0] > 0
+
+
+def overview(con: sqlite3.Connection) -> dict:
+    links = []
+    for link in con.execute("SELECT * FROM bank_links WHERE status != 'en_attente' ORDER BY id"):
+        accounts = [dict(r) | {"iban_masked": mask_iban(r["iban"])} for r in con.execute(
+            "SELECT b.uid, b.name, b.iban, b.currency, b.kind, b.account_id, b.last_sync, a.name AS account_name "
+            "FROM bank_accounts b LEFT JOIN accounts a ON a.id = b.account_id WHERE b.link_id = ? ORDER BY b.name",
+            (link["id"],))]
+        for a in accounts:
+            a.pop("iban", None)
+        expired = bool(link["valid_until"]) and link["valid_until"] < now_utc().isoformat()
+        links.append({"id": link["id"], "bank": link["aspsp_name"], "country": link["aspsp_country"],
+                      "status": "expire" if expired else link["status"], "valid_until": link["valid_until"],
+                      "last_sync": link["last_sync"], "last_error": link["last_error"], "accounts": accounts})
+    s = store.get_settings(con)
+    return {"configured": configured(con), "app_id": s.get("eb_app_id") or "", "redirect_url": redirect_url(con),
+            "default_redirect": default_redirect(), "control_panel": CONTROL_PANEL, "links": links}
+
+
+def mask_iban(iban: str) -> str:
+    iban = (iban or "").replace(" ", "")
+    return f"{iban[:4]} •••• {iban[-4:]}" if len(iban) > 8 else iban

@@ -4,10 +4,11 @@ Tableau de bord de ta vie financière, en local : comptes, dépenses classées a
 budgets, abonnements, placements, objectifs et indépendance financière. Thème sombre
 « Améthyste ».
 
-> **Tes données ne quittent pas l'ordinateur.** L'application n'écoute que sur l'ordinateur
-> (127.0.0.1), les polices sont incluses (aucune requête externe) et la base de données est
-> rangée dans `~/.local/share/patrimoine`, hors du dossier du code : un `git pull` ou un
-> `git add -A` ne peut ni l'effacer ni la publier.
+> **Tes données restent sur l'ordinateur.** L'application n'écoute que sur l'ordinateur
+> (127.0.0.1), les polices sont incluses et la base de données est rangée dans
+> `~/.local/share/patrimoine`, hors du dossier du code : un `git pull` ou un `git add -A` ne peut
+> ni l'effacer ni la publier. Seule exception, si tu l'actives : la connexion automatique aux
+> banques passe par Enable Banking (voir plus bas).
 
 ## Installation
 
@@ -45,8 +46,17 @@ l'application avec des données de démonstration** (un an de vie financière fi
 
 ## Importer ses relevés
 
-Dans l'espace client de ta banque : liste des opérations du compte → « Exporter » ou
-« Télécharger » → **format CSV**. Puis **Importer un relevé** dans l'application.
+Dans l'espace client de ta banque, exporte les opérations du compte, puis **Importer un relevé**
+dans l'application. Formats lus : **CSV, TSV, Excel (.xlsx) et OFX**.
+
+| Banque | Où trouver l'export |
+|---|---|
+| Crédit Agricole | Menu **Documents** → « Télécharger l'historique des opérations » → coche le compte → CSV, Excel ou OFX (les trois sont lus). 6 à 12 mois d'historique selon la caisse régionale ; les intitulés varient d'une caisse à l'autre. |
+| La Banque Postale | Page du compte → **« Télécharger le détail »** → CSV, TSV ou OFX. Jusqu'à 6 mois. |
+| Revolut | Application : le compte → **Relevé** → format **Excel** (le fichier obtenu est un CSV). Les lignes d'épargne (coffres) et des autres devises sont écartées, avec un message. |
+
+Ces chemins viennent des guides publiés par les banques et des sites qui les décrivent : les menus
+peuvent changer.
 
 - Le format est reconnu tout seul : encodage, séparateur, lignes parasites avant le tableau,
   colonnes (date d'opération plutôt que date de valeur, montant unique ou Débit / Crédit,
@@ -59,11 +69,49 @@ Dans l'espace client de ta banque : liste des opérations du compte → « Expor
   opérations (deux opérations identiques le même jour restent deux opérations).
 - **Solde** : repris du fichier quand il y figure, sinon à indiquer dans l'écran d'import. Il
   sert de point de départ : l'historique du compte est reconstitué à partir des opérations.
-- Les fichiers Excel (`.xls`, `.xlsx`) ne sont pas lus : choisir l'export CSV.
+- L'ancien format Excel (`.xls`) n'est pas lu : choisir CSV, `.xlsx` ou OFX.
+- Pour un même compte, garde le même format d'export d'un mois sur l'autre : les libellés d'un
+  OFX et d'un CSV diffèrent, ce qui gênerait la détection des doublons.
 
 Livrets, PEA, assurance-vie, crypto et biens immobiliers sans relevé CSV se saisissent à la main :
 une valeur globale (page Comptes) ou ligne par ligne (page Investissements). Chaque mise à jour
 est gardée pour l'historique.
+
+## Connexion automatique aux banques (Enable Banking)
+
+Page **Comptes → Configurer la connexion**. Les opérations et les soldes arrivent alors tout seuls,
+en lecture seule, par l'API DSP2 de la banque, via **Enable Banking** (agrégateur agréé). Son mode
+« restreint » est gratuit pour un usage personnel et non commercial : il ne donne accès qu'aux
+comptes que tu as reliés toi-même. GoCardless (ex-Nordigen), l'ancienne solution gratuite,
+n'accepte plus de nouvelles inscriptions depuis juillet 2025.
+
+1. Crée un compte sur [enablebanking.com](https://enablebanking.com/cp/applications), puis une
+   application de type **Production**.
+2. Déclare l'adresse de retour `http://localhost:8502/api/banques/retour` (bouton Copier dans
+   l'application). Si le panneau exige une adresse en https, déclare la même en https : après
+   l'accord de la banque, la page ne s'affichera pas ; colle alors son adresse dans « La banque t'a
+   renvoyé vers une page qui ne s'affiche pas ? ».
+3. Laisse le panneau créer la clé et télécharge le fichier `.pem`.
+4. Active le mode gratuit (« Activate by linking accounts ») en reliant tes comptes.
+5. Dans Patrimoine : identifiant de l'application + fichier `.pem`, puis **Ajouter une banque**,
+   choisis-la (Crédit Agricole : ta caisse régionale ; Revolut : essaie Lituanie s'il n'est pas
+   listé en France), donne ton accord sur le site de la banque et choisis où ranger chaque compte.
+   Un compte déjà alimenté par des relevés peut être choisi : les opérations déjà présentes (même
+   montant, dates à 3 jours près) ne sont pas doublées.
+
+Ensuite : synchronisation à l'ouverture de l'application puis toutes les 6 heures tant qu'elle reste
+ouverte (les banques limitent à 4 consultations par jour sans toi), et bouton **Synchroniser**.
+Seules les opérations comptabilisées sont importées (les opérations en attente peuvent encore
+changer). L'accord donné à la banque dure au plus 180 jours : le bouton **Reconnecter** le renouvelle
+sans perdre le rangement des comptes.
+
+La clé privée reste dans `~/.local/share/patrimoine/enablebanking.pem` (lisible par toi seul),
+n'est jamais affichée ni incluse dans les sauvegardes ; les sessions bancaires non plus (après une
+restauration, reconnecte la banque).
+
+> Le connecteur suit la documentation publique d'Enable Banking et a été testé contre une fausse
+> API qui reproduit ses réponses, pas encore avec une vraie banque. Si une étape échoue, le message
+> d'erreur de l'application dit ce qu'Enable Banking a répondu.
 
 ## Classement des opérations
 
@@ -94,7 +142,7 @@ un support à toi) ; **Restaurer une sauvegarde** le recharge. En ligne de comma
 | `patrimoine demo` | Charge les données de démonstration (refuse s'il y a déjà des relevés importés) |
 | `patrimoine export [fichier.json]` | Écrit une sauvegarde |
 | `patrimoine info` | Emplacement des données, nombre de comptes et d'opérations |
-| `pytest` | Lance les tests (lecture des formats de banques, classement, calculs, API) |
+| `pytest` | Lance les tests (formats de banques, classement, calculs, API, connexion Enable Banking contre une fausse API) |
 
 La variable `PATRIMOINE_HOME` change le dossier des données (utile pour essayer sans toucher aux
 vraies).
@@ -103,7 +151,8 @@ vraies).
 
 ```
 src/patrimoine/
-  importers/csvbank.py   lecture des relevés CSV (détection du format, des colonnes, des nombres)
+  importers/csvbank.py   lecture des relevés CSV, TSV, Excel et OFX (détection du format, des colonnes, des nombres)
+  sync/enablebanking.py  connexion automatique (DSP2) : autorisation, sessions, soldes, opérations
   categories.py          catégories et règles de classement
   textutil.py            nettoyage des libellés (« CARTE X1234 13/03 MONOPRIX » -> « Monoprix »)
   store.py               comptes, opérations, règles, budgets, placements, objectifs, sauvegarde
@@ -116,9 +165,8 @@ src/patrimoine/
 
 ## Prochaines étapes
 
-1. **Connexion automatique aux banques** via un agrégateur agréé DSP2 (Powens, Bridge ou
-   Enable Banking) : lecture seule, environ 4 rafraîchissements par jour, consentement à
-   renouveler tous les 180 jours. La clé de l'agrégateur restera sur l'ordinateur.
+1. **Essayer la connexion automatique** avec La Banque Postale, le Crédit Agricole et Revolut, et
+   ajuster le connecteur aux réponses réelles de leurs API.
 2. **Cours en direct** des ETF et cryptos, et import des positions des courtiers qui ont une API
    (Trading 212, Interactive Brokers, Kraken…).
 3. **Alertes** (budget presque atteint, prélèvement inhabituel) et **rapport mensuel** rédigé.

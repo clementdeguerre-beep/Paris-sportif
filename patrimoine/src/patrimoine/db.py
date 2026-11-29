@@ -86,6 +86,30 @@ CREATE TABLE IF NOT EXISTS budgets (
     category     TEXT PRIMARY KEY,
     amount_cents INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS bank_links (          -- connexions automatiques (Enable Banking)
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    provider      TEXT NOT NULL DEFAULT 'enablebanking',
+    aspsp_name    TEXT NOT NULL,
+    aspsp_country TEXT NOT NULL,
+    session_id    TEXT,
+    valid_until   TEXT,
+    state         TEXT,                              -- jeton anti-falsification pendant l'autorisation
+    status        TEXT NOT NULL DEFAULT 'en_attente', -- en_attente | actif | reconnexion | erreur | expire
+    last_sync     TEXT,
+    last_error    TEXT,
+    created_at    TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS bank_accounts (
+    uid        TEXT PRIMARY KEY,                     -- identifiant du compte dans la session
+    link_id    INTEGER NOT NULL REFERENCES bank_links(id) ON DELETE CASCADE,
+    account_id INTEGER REFERENCES accounts(id) ON DELETE SET NULL,
+    name       TEXT NOT NULL DEFAULT '',
+    iban       TEXT NOT NULL DEFAULT '',
+    currency   TEXT NOT NULL DEFAULT 'EUR',
+    kind       TEXT NOT NULL DEFAULT 'courant',
+    last_sync  TEXT,
+    created_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS goals (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
     name          TEXT NOT NULL,
@@ -98,7 +122,10 @@ CREATE TABLE IF NOT EXISTS goals (
 );
 """
 
-TABLES = ["settings", "accounts", "imports", "transactions", "holdings", "valuations", "rules", "budgets", "goals"]
+TABLES = ["settings", "accounts", "imports", "transactions", "holdings", "valuations", "rules", "budgets", "goals",
+          "bank_links", "bank_accounts"]
+# les sauvegardes n'emportent pas les sessions bancaires : on reconnecte la banque après une restauration
+BACKUP_TABLES = [t for t in TABLES if not t.startswith("bank_")]
 
 
 def connect(path: Path | str | None = None) -> sqlite3.Connection:

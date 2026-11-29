@@ -17,6 +17,7 @@ def fixture_bytes(name: str) -> bytes:
 @pytest.fixture
 def home(tmp_path, monkeypatch):
     monkeypatch.setenv("PATRIMOINE_HOME", str(tmp_path / "data"))
+    monkeypatch.setenv("PATRIMOINE_NO_AUTOSYNC", "1")
     return tmp_path / "data"
 
 

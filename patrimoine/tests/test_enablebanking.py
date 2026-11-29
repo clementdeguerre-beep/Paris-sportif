@@ -1,0 +1,219 @@
+"""Connexion Enable Banking, contre une fausse API (aucun appel réseau)."""
+import json
+import stat
+from datetime import date
+
+import httpx
+import jwt
+import pytest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+
+from conftest import TODAY, fixture_bytes
+from patrimoine import store
+from patrimoine.importers import csvbank
+from patrimoine.sync import enablebanking as eb
+
+IBAN = "FR7620041000011234567890123"
+
+
+@pytest.fixture(scope="module")
+def keypair():
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    pem = key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                            serialization.NoEncryption()).decode()
+    public = key.public_key().public_bytes(serialization.Encoding.PEM,
+                                           serialization.PublicFormat.SubjectPublicKeyInfo).decode()
+    return pem, public
+
+
+class FakeBank:
+    """Répond comme l'API Enable Banking et garde la trace des requêtes."""
+
+    def __init__(self):
+        self.requests = []
+        self.pages = {
+            None: {"transactions": [
+                {"entry_reference": "R1", "status": "BOOK", "credit_debit_indicator": "DBIT",
+                 "transaction_amount": {"amount": "23.45", "currency": "EUR"}, "booking_date": "2026-11-27",
+                 "transaction_date": "2026-11-26", "remittance_information": ["CARTE X1234 26/11 MONOPRIX"]},
+                {"entry_reference": "R2", "status": "PDNG", "credit_debit_indicator": "DBIT",
+                 "transaction_amount": {"amount": "9.99", "currency": "EUR"}, "booking_date": "2026-11-28",
+                 "remittance_information": ["CB NETFLIX.COM"]},
+            ], "continuation_key": "page2"},
+            "page2": {"transactions": [
+                {"status": "BOOK", "credit_debit_indicator": "CRDT",
+                 "transaction_amount": {"amount": "3514.00", "currency": "EUR"}, "booking_date": "2026-11-25",
+                 "debtor": {"name": "ACME SAS"}, "remittance_information": ["VIR SEPA SALAIRE NOVEMBRE"]},
+                {"entry_reference": "R4", "status": "BOOK", "credit_debit_indicator": "DBIT",
+                 "transaction_amount": {"amount": "15.00", "currency": "USD"}, "booking_date": "2026-11-24",
+                 "remittance_information": ["AMAZON US"]},
+            ], "continuation_key": None},
+        }
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content) if request.content else None
+        self.requests.append((request.method, request.url.path, dict(request.url.params), body,
+                              request.headers.get("authorization")))
+        path = request.url.path
+        if path == "/application":
+            return httpx.Response(200, json={"name": "Patrimoine perso", "environment": "PRODUCTION", "active": True})
+        if path == "/aspsps":
+            return httpx.Response(200, json={"aspsps": [
+                {"name": "La Banque Postale", "country": "FR", "psu_types": ["personal", "business"],
+                 "maximum_consent_validity": 15552000},
+                {"name": "Revolut", "country": "FR", "psu_types": ["personal"]}]})
+        if path == "/auth":
+            return httpx.Response(200, json={"url": "https://banque.example/autoriser?id=42", "authorization_id": "a1"})
+        if path == "/sessions" and request.method == "POST":
+            if body["code"] == "mauvais":
+                return httpx.Response(422, json={"message": "Code expiré"})
+            return httpx.Response(200, json={
+                "session_id": "s1", "access": {"valid_until": "2027-05-27T12:00:00+00:00"},
+                "aspsp": {"name": "La Banque Postale", "country": "FR"},
+                "accounts": [{"uid": "u1", "account_id": {"iban": IBAN}, "name": "CCP M. Dupont",
+                              "currency": "EUR", "cash_account_type": "CACC"}]})
+        if path.startswith("/sessions/") and request.method == "DELETE":
+            return httpx.Response(200, json={})
+        if path == "/accounts/u1/balances":
+            return httpx.Response(200, json={"balances": [
+                {"balance_amount": {"amount": "1200.00", "currency": "EUR"}, "balance_type": "CLBD",
+                 "reference_date": "2026-11-27"},
+                {"balance_amount": {"amount": "1234.56", "currency": "EUR"}, "balance_type": "ITBD"}]})
+        if path == "/accounts/u1/transactions":
+            return httpx.Response(200, json=self.pages[request.url.params.get("continuation_key")])
+        return httpx.Response(404, json={"message": "inconnu"})
+
+
+@pytest.fixture
+def fake():
+    return FakeBank()
+
+
+@pytest.fixture
+def client(keypair, fake):
+    return eb.Client("app-123", keypair[0], http=httpx.Client(transport=httpx.MockTransport(fake)))
+
+
+def test_jwt_claims(client, keypair):
+    token = client.token()
+    assert jwt.get_unverified_header(token)["kid"] == "app-123"
+    claims = jwt.decode(token, keypair[1], algorithms=["RS256"], audience="api.enablebanking.com")
+    assert claims["iss"] == "enablebanking.com" and claims["exp"] - claims["iat"] == 3600
+
+
+def test_credentials_are_private(con, keypair):
+    with pytest.raises(eb.BankError, match="clé privée"):
+        eb.save_credentials(con, "app-123", "pas une clé", "")
+    eb.save_credentials(con, "app-123", keypair[0], "")
+    assert eb.configured(con)
+    assert stat.S_IMODE(eb.key_path().stat().st_mode) == 0o600
+    assert eb.redirect_url(con).startswith("http://localhost:8502/")
+    assert "PRIVATE KEY" not in json.dumps(eb.overview(con))
+    eb.forget_credentials(con)
+    assert not eb.configured(con) and not eb.key_path().exists()
+
+
+def test_full_flow(con, client, fake):
+    url = eb.start(con, client, "La Banque Postale", "FR", max_validity_s=15552000)
+    assert url.startswith("https://banque.example/")
+    auth = next(r for r in fake.requests if r[1] == "/auth")[3]
+    assert auth["aspsp"] == {"name": "La Banque Postale", "country": "FR"} and auth["psu_type"] == "personal"
+    assert auth["redirect_url"] == eb.default_redirect() and auth["access"]["valid_until"]
+    state = con.execute("SELECT state FROM bank_links").fetchone()[0]
+
+    with pytest.raises(eb.BankError, match="inconnue"):
+        eb.complete(con, client, "code", "faux-etat")
+    link_id = eb.complete(con, client, "code-ok", state)
+    view = eb.overview(con)["links"][0]
+    assert view["status"] == "actif" and view["accounts"][0]["iban_masked"] == "FR76 •••• 0123"
+
+    eb.map_accounts(con, [{"uid": "u1", "account_id": "new", "name": "La Banque Postale"}])
+    result = eb.sync(con, client, today=TODAY)
+    assert result["errors"] == [] and result["added"] == 2          # en attente et dollars écartés
+    rows = con.execute("SELECT date, amount_cents, category, label FROM transactions ORDER BY date").fetchall()
+    assert [(r["date"], r["amount_cents"], r["category"]) for r in rows] == [
+        ("2026-11-25", 351400, "salaire"), ("2026-11-26", -2345, "courses")]
+    acc = store.list_accounts(con)[0]
+    assert acc["name"] == "La Banque Postale" and acc["balance_cents"] == 123456   # solde ITBD préféré
+    assert ("GET", "/accounts/u1/transactions", {"date_from": "2025-11-29", "continuation_key": "page2"}, None) in \
+        [r[:4] for r in fake.requests]
+
+    again = eb.sync(con, client, today=TODAY)                        # rien en double
+    assert again["added"] == 0
+    assert con.execute("SELECT COUNT(*) FROM transactions").fetchone()[0] == 2
+    assert con.execute("SELECT last_sync FROM bank_links WHERE id = ?", (link_id,)).fetchone()[0]
+
+
+def test_reconnect_keeps_account_mapping(con, client):
+    eb.start(con, client, "La Banque Postale", "FR")
+    state = con.execute("SELECT state FROM bank_links").fetchone()[0]
+    link_id = eb.complete(con, client, "code-ok", state)
+    eb.map_accounts(con, [{"uid": "u1", "account_id": "new"}])
+    account_id = con.execute("SELECT account_id FROM bank_accounts").fetchone()[0]
+    eb.start(con, client, "La Banque Postale", "FR", link_id=link_id)
+    state = con.execute("SELECT state FROM bank_links WHERE id = ?", (link_id,)).fetchone()[0]
+    eb.complete(con, client, "code-ok", state)
+    assert con.execute("SELECT account_id FROM bank_accounts").fetchone()[0] == account_id
+
+
+def test_csv_history_is_not_duplicated(con, client):
+    acc = store.create_account(con, "CCP", "La Banque Postale", "courant", None, on=TODAY)
+    rows = csvbank.parse(fixture_bytes("banque_postale.csv")).rows        # Monoprix 27/11, salaire 26/11…
+    store.import_rows(con, acc, rows)
+    eb.start(con, client, "La Banque Postale", "FR")
+    state = con.execute("SELECT state FROM bank_links").fetchone()[0]
+    eb.complete(con, client, "code-ok", state)
+    eb.map_accounts(con, [{"uid": "u1", "account_id": acc}])
+    result = eb.sync(con, client, today=TODAY)
+    # les deux opérations de la banque existent déjà dans le relevé (mêmes montants, dates proches)
+    assert result["added"] == 0
+    assert con.execute("SELECT COUNT(*) FROM transactions").fetchone()[0] == 3
+
+
+def test_errors_are_explained(con, client):
+    eb.start(con, client, "La Banque Postale", "FR")
+    state = con.execute("SELECT state FROM bank_links").fetchone()[0]
+    with pytest.raises(eb.BankError, match="422.*Code expiré"):
+        eb.complete(con, client, "mauvais", state)
+    with pytest.raises(eb.BankError, match="refusé"):
+        eb.code_from_url("http://localhost:8502/api/banques/retour?error=access_denied&state=x")
+    assert eb.code_from_url("https://localhost:8502/api/banques/retour?code=abc&state=xyz") == ("abc", "xyz")
+
+
+def test_transaction_mapping():
+    row = eb.to_row({"status": "BOOK", "credit_debit_indicator": "DBIT", "booking_date": "2026-11-02",
+                     "transaction_amount": {"amount": "12.30", "currency": "EUR"}, "creditor": {"name": "SNCF"}})
+    assert row.amount_cents == -1230 and row.label == "SNCF" and row.key == "eb:2026-11-02|-1230"
+    assert eb.to_row({"status": "PDNG", "transaction_amount": {"amount": "1"}, "booking_date": "2026-11-02"}) is None
+    assert eb.pick_balance([{"balance_type": "CLBD", "balance_amount": {"amount": "-5.5"},
+                             "reference_date": "2026-11-27"}], date(2026, 11, 29)) == (-550, date(2026, 11, 27))
+
+
+def test_api_endpoints(monkeypatch, keypair, fake, home):
+    from fastapi.testclient import TestClient
+    from patrimoine.web.api import app
+    original = eb.client_for
+    monkeypatch.setattr(eb, "client_for",
+                        lambda con, http=None: original(con, http=httpx.Client(transport=httpx.MockTransport(fake))))
+    with TestClient(app) as c:
+        assert c.get("/api/banques").json()["configured"] is False
+        r = c.post("/api/banques/config", json={"app_id": "app-123", "private_key": keypair[0]}).json()
+        assert r["ok"] and r["application"]["name"] == "Patrimoine perso"
+        banks = c.get("/api/banques/aspsps", params={"country": "fr"}).json()
+        assert [b["name"] for b in banks] == ["La Banque Postale", "Revolut"]
+        url = c.post("/api/banques/connexion", json={"name": "Revolut", "country": "FR"}).json()["url"]
+        assert url.startswith("https://banque.example/")
+        bad = c.get("/api/banques/retour", params={"code": "x", "state": "inconnu"}, follow_redirects=False)
+        assert bad.status_code == 303 and "banque_erreur=" in bad.headers["location"]
+        from patrimoine import db
+        state = db.connect().execute("SELECT state FROM bank_links").fetchone()[0]
+        ok = c.get("/api/banques/retour", params={"code": "code-ok", "state": state}, follow_redirects=False)
+        assert ok.status_code == 303 and ok.headers["location"].startswith("/#/comptes?banque=")
+        link_id = int(ok.headers["location"].rsplit("=", 1)[1])
+        sync = c.post("/api/banques/comptes", json={"link_id": link_id,
+                                                    "accounts": [{"uid": "u1", "account_id": "new"}]}).json()
+        assert sync["added"] == 2
+        assert c.post("/api/banques/synchroniser", json={}).json()["added"] == 0
+        assert c.delete(f"/api/banques/liens/{link_id}").json()["ok"]
+        assert c.get("/api/banques").json()["links"] == []

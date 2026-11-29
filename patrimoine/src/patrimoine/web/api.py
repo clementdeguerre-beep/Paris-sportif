@@ -7,20 +7,28 @@ from __future__ import annotations
 import base64
 import binascii
 import json
+import logging
+import os
 import subprocess
+import threading
+from contextlib import asynccontextmanager
 from datetime import date
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import HTMLResponse, JSONResponse, Response
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from patrimoine import __version__, analytics, config, db, demo, store
 from patrimoine import categories as cats
 from patrimoine.importers import csvbank
+from patrimoine.sync import enablebanking as eb
+
+log = logging.getLogger("patrimoine")
 
 STATIC = Path(__file__).parent / "static"
 PROJECT = Path(__file__).resolve().parents[3]
@@ -40,7 +48,40 @@ def code_version() -> str:
 
 
 VERSION = code_version()
-app = FastAPI(title="Patrimoine", docs_url=None, redoc_url=None, openapi_url=None)
+_sync_lock = threading.Lock()       # une synchronisation bancaire à la fois
+
+
+def autosync_loop(stop: threading.Event) -> None:
+    """Synchronise les banques connectées au démarrage puis toutes les 6 heures (si l'appli est ouverte)."""
+    if stop.wait(20):
+        return
+    while True:
+        try:
+            con = db.connect()
+            try:
+                if eb.due(con) and _sync_lock.acquire(blocking=False):
+                    try:
+                        eb.sync(con, eb.client_for(con))
+                    finally:
+                        _sync_lock.release()
+            finally:
+                con.close()
+        except Exception:      # une panne réseau ne doit pas arrêter l'application
+            log.exception("synchronisation automatique")
+        if stop.wait(1800):
+            return
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    stop = threading.Event()
+    if not os.environ.get("PATRIMOINE_NO_AUTOSYNC"):
+        threading.Thread(target=autosync_loop, args=(stop,), daemon=True, name="autosync").start()
+    yield
+    stop.set()
+
+
+app = FastAPI(title="Patrimoine", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
 app.mount("/static", StaticFiles(directory=STATIC), name="static")
 
 
@@ -285,7 +326,8 @@ def import_preview(body: ImportIn, con=Depends(get_con)) -> dict:
         "format": res.format, "institution": res.institution, "encoding": res.encoding,
         "delimiter": {";": "point-virgule", ",": "virgule", "\t": "tabulation", "|": "barre"}.get(res.delimiter, res.delimiter),
         "decimal": res.decimal, "columns": res.columns, "mapping": res.mapping.as_dict(),
-        "roles": csvbank.ROLE_LABELS, "warnings": res.warnings, "count": len(res.rows), "skipped": res.skipped,
+        "roles": csvbank.ROLE_LABELS, "warnings": res.warnings, "notes": res.notes, "count": len(res.rows),
+        "skipped": res.skipped,
         "date_min": res.date_min, "date_max": res.date_max, "balance": store.euros(res.balance_cents),
         "balance_source": res.balance_source, "sample": sample,
         "credits": store.euros(sum(r.amount_cents for r in res.rows if r.amount_cents > 0)),
@@ -441,4 +483,146 @@ def wipe(body: WipeIn, con=Depends(get_con)) -> dict:
     if body.confirm != "EFFACER":
         raise HTTPException(400, "Confirmation manquante.")
     store.wipe(con)
+    return {"ok": True}
+
+
+# --------------------------------------------------------------------------- connexion automatique (Enable Banking)
+def _bank(exc: Exception) -> HTTPException:
+    return HTTPException(400, str(exc))
+
+
+@app.get("/api/banques")
+def banques(con=Depends(get_con)) -> dict:
+    return eb.overview(con)
+
+
+class BankConfigIn(BaseModel):
+    app_id: str
+    private_key: str | None = None
+    redirect_url: str = ""
+
+
+@app.post("/api/banques/config")
+def bank_config(body: BankConfigIn, con=Depends(get_con)) -> dict:
+    try:
+        eb.save_credentials(con, body.app_id, body.private_key, body.redirect_url)
+    except eb.BankError as exc:
+        raise _bank(exc) from exc
+    try:
+        application = eb.client_for(con).application()
+    except eb.BankError as exc:
+        return {"ok": False, "message": str(exc)}
+    return {"ok": True, "application": {k: application.get(k) for k in ("name", "environment", "active", "redirect_urls")
+                                        if k in application}}
+
+
+@app.delete("/api/banques/config")
+def bank_forget(con=Depends(get_con)) -> dict:
+    eb.forget_credentials(con)
+    return {"ok": True}
+
+
+_aspsp_cache: dict[str, list] = {}
+
+
+@app.get("/api/banques/aspsps")
+def bank_list(country: str = "FR", con=Depends(get_con)) -> list[dict]:
+    country = country.upper()[:2]
+    if country not in _aspsp_cache:
+        try:
+            items = eb.client_for(con).aspsps(country)
+        except eb.BankError as exc:
+            raise _bank(exc) from exc
+        _aspsp_cache[country] = sorted(
+            ({"name": a.get("name"), "country": a.get("country", country), "logo": a.get("logo"),
+              "beta": a.get("beta", False), "max_validity": a.get("maximum_consent_validity"),
+              "personal": "personal" in (a.get("psu_types") or ["personal"])} for a in items if a.get("name")),
+            key=lambda a: a["name"].lower())
+    return _aspsp_cache[country]
+
+
+class BankConnectIn(BaseModel):
+    name: str
+    country: str
+    link_id: int | None = None
+    max_validity: int | None = None
+
+
+@app.post("/api/banques/connexion")
+def bank_connect(body: BankConnectIn, con=Depends(get_con)) -> dict:
+    try:
+        url = eb.start(con, eb.client_for(con), body.name, body.country, link_id=body.link_id,
+                       max_validity_s=body.max_validity)
+    except eb.BankError as exc:
+        raise _bank(exc) from exc
+    return {"url": url}
+
+
+@app.get("/api/banques/retour")
+def bank_return(code: str = "", state: str = "", error: str = "", error_description: str = "",
+                con=Depends(get_con)):
+    """Adresse de retour déclarée chez Enable Banking : la banque y renvoie après l'identification."""
+    try:
+        if error:
+            raise eb.BankError(f"La banque a refusé ou annulé l'autorisation : {error_description or error}")
+        if not code or not state:
+            raise eb.BankError("Retour de la banque sans code d'autorisation.")
+        link_id = eb.complete(con, eb.client_for(con), code, state)
+    except eb.BankError as exc:
+        return RedirectResponse(f"/#/comptes?banque_erreur={quote(str(exc))}", status_code=303)
+    return RedirectResponse(f"/#/comptes?banque={link_id}", status_code=303)
+
+
+class BankPasteIn(BaseModel):
+    url: str
+
+
+@app.post("/api/banques/retour")
+def bank_return_pasted(body: BankPasteIn, con=Depends(get_con)) -> dict:
+    """Quand la page de retour ne s'affiche pas : l'utilisateur colle l'adresse où la banque l'a renvoyé."""
+    try:
+        code, state = eb.code_from_url(body.url)
+        return {"link_id": eb.complete(con, eb.client_for(con), code, state)}
+    except eb.BankError as exc:
+        raise _bank(exc) from exc
+
+
+class BankMapIn(BaseModel):
+    link_id: int
+    accounts: list[dict[str, Any]]
+
+
+@app.post("/api/banques/comptes")
+def bank_map(body: BankMapIn, con=Depends(get_con)) -> dict:
+    try:
+        eb.map_accounts(con, body.accounts)
+        with _sync_lock:
+            return eb.sync(con, eb.client_for(con), link_id=body.link_id)
+    except (eb.BankError, KeyError, ValueError) as exc:
+        raise _bank(exc) from exc
+
+
+class BankSyncIn(BaseModel):
+    link_id: int | None = None
+
+
+@app.post("/api/banques/synchroniser")
+def bank_sync(body: BankSyncIn, con=Depends(get_con)) -> dict:
+    if not _sync_lock.acquire(timeout=120):
+        raise HTTPException(409, "Une synchronisation est déjà en cours.")
+    try:
+        return eb.sync(con, eb.client_for(con), link_id=body.link_id)
+    except eb.BankError as exc:
+        raise _bank(exc) from exc
+    finally:
+        _sync_lock.release()
+
+
+@app.delete("/api/banques/liens/{link_id}")
+def bank_remove(link_id: int, con=Depends(get_con)) -> dict:
+    try:
+        client = eb.client_for(con)
+    except eb.BankError:
+        client = None
+    eb.remove_link(con, link_id, client)
     return {"ok": True}

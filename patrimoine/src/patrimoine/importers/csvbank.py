@@ -11,24 +11,28 @@ Les exports varient beaucoup d'une banque à l'autre ; tout est détecté à par
 - fichiers sans ligne d'en-tête (LCL) : colonnes devinées d'après les valeurs.
 
 Les colonnes devinées peuvent être corrigées par l'utilisateur (`mapping`).
+Les exports Excel (.xlsx) et OFX sont lus aussi : le Crédit Agricole propose Excel par défaut,
+La Banque Postale et le Crédit Agricole proposent OFX.
 """
 from __future__ import annotations
 
 import csv
+import html
 import io
 import re
 from collections import Counter
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, datetime
 from statistics import mean
 
 from patrimoine.textutil import clean_spaces, normalize
 
-ROLES = ("date", "label", "label_extra", "amount", "debit", "credit", "fee", "balance", "state", "bank_category")
+ROLES = ("date", "label", "label_extra", "amount", "debit", "credit", "fee", "balance", "state", "bank_category",
+         "product", "currency")
 ROLE_LABELS = {
     "date": "Date", "label": "Libellé", "label_extra": "Détail du libellé", "amount": "Montant",
     "debit": "Débit", "credit": "Crédit", "fee": "Frais", "balance": "Solde", "state": "Statut",
-    "bank_category": "Catégorie de la banque",
+    "bank_category": "Catégorie de la banque", "product": "Produit", "currency": "Devise",
 }
 SKIP_STATES = {"REVERTED", "DECLINED", "FAILED", "PENDING", "ANNULE", "ANNULEE", "REFUSE", "REFUSEE",
                "EN ATTENTE", "REJETE", "REJETEE", "CANCELLED", "CANCELED", "ECHOUE", "ECHOUEE"}
@@ -50,6 +54,8 @@ class Mapping:
     balance: int | None = None
     state: int | None = None
     bank_category: int | None = None
+    product: int | None = None
+    currency: int | None = None
 
     def as_dict(self) -> dict:
         return {r: getattr(self, r) for r in ROLES}
@@ -71,6 +77,7 @@ class Row:
     amount_cents: int
     balance_cents: int | None
     bank_category: str
+    key: str | None = None      # identifiant stable fourni par la source (synchronisation bancaire)
 
 
 @dataclass
@@ -88,7 +95,8 @@ class ParseResult:
     skipped: int
     balance_cents: int | None
     balance_source: str | None
-    warnings: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)   # bloquants : l'import est refusé
+    notes: list[str] = field(default_factory=list)      # informations : l'import reste possible
 
     @property
     def date_min(self) -> str | None:
@@ -295,6 +303,12 @@ def _score(role: str, h: str) -> int:
             return 0
         # la plus précise : « Sous catégorie » (Caisse d'Épargne) plutôt que « categoryParent » (Boursorama)
         return 10 + has("sous") - 3 * has("parent", "categoryparent")
+    if role == "product":
+        return 10 if has("product", "produit") else 0
+    if role == "currency":
+        if has("original", "foreign", "origine", "initial", "initiale"):
+            return 0
+        return 10 if has("currency", "devise", "monnaie") else 0
     if role == "label":
         if has("account", "compte", "iban", "bic", "numero", "accountlabel", "accountnum"):
             return 0
@@ -349,6 +363,8 @@ def guess_mapping(header: list[str]) -> Mapping:
     m.label_extra = pick("label", 3)
     m.state = pick("state")
     m.bank_category = pick("bank_category")
+    m.product = pick("product")
+    m.currency = pick("currency")
     return m
 
 
@@ -442,16 +458,23 @@ def balance_from_preamble(preamble: list[list[str]], decimal: str) -> int | None
 
 # --------------------------------------------------------------------------- lecture complète
 def parse(data: bytes, mapping: dict | None = None) -> ParseResult:
+    """Lit un relevé CSV, TSV, Excel (.xlsx) ou OFX."""
     if not data or not data.strip():
         raise ImportProblem("Le fichier est vide.")
-    if data[:4] == b"PK\x03\x04" or data[:8] == b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1":
-        raise ImportProblem("C'est un fichier Excel (.xls/.xlsx). Exporte le relevé au format CSV, "
-                            "ou ouvre-le dans un tableur et enregistre-le en CSV.")
-    text, encoding = decode(data)
-    if "<html" in text[:2000].lower() or "<?xml" in text[:200].lower() or "OFXHEADER" in text[:300]:
-        raise ImportProblem("Ce fichier n'est pas un CSV (HTML, XML ou OFX). Choisis l'export CSV.")
-    delimiter = sniff_delimiter(text)
-    rows = read_rows(text, delimiter)
+    if data[:8] == b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1":
+        raise ImportProblem("Ancien format Excel (.xls) : choisis l'export CSV, Excel récent (.xlsx) ou OFX, "
+                            "ou ouvre le fichier dans un tableur et enregistre-le en CSV.")
+    if data[:4] == b"PK\x03\x04":
+        rows, encoding, delimiter = xlsx_rows(data), "Excel (.xlsx)", "tableur"
+    else:
+        text, encoding = decode(data)
+        head = text[:3000]
+        if "OFXHEADER" in head or "<OFX>" in head.upper():
+            return parse_ofx(text, encoding)
+        if "<html" in head.lower() or "<?xml" in text[:200].lower():
+            raise ImportProblem("Ce fichier n'est pas un relevé lisible (page web ou XML). Choisis l'export CSV ou OFX.")
+        delimiter = sniff_delimiter(text)
+        rows = read_rows(text, delimiter)
     if not rows:
         raise ImportProblem("Le fichier est vide.")
 
@@ -479,7 +502,14 @@ def parse(data: bytes, mapping: dict | None = None) -> ParseResult:
     order = detect_date_order([cell(r, m.date) for r in body])
 
     out: list[Row] = []
-    skipped = 0
+    skipped = other_product = other_currency = 0
+    notes: list[str] = []
+    main_product = None
+    if m.product is not None and m.date is not None:
+        # relevé Revolut mêlant compte courant et épargne : on garde le produit principal
+        products = Counter(clean_spaces(cell(r, m.product)) for r in body if parse_date(cell(r, m.date), order))
+        if len(products) > 1:
+            main_product = products.most_common(1)[0][0]
     if not warnings:
         for r in body:
             d = parse_date(cell(r, m.date), order)
@@ -488,6 +518,12 @@ def parse(data: bytes, mapping: dict | None = None) -> ParseResult:
                 continue
             if m.state is not None and normalize(cell(r, m.state)) in SKIP_STATES:
                 skipped += 1
+                continue
+            if main_product is not None and clean_spaces(cell(r, m.product)) != main_product:
+                other_product += 1
+                continue
+            if m.currency is not None and cell(r, m.currency).strip().upper() not in ("", "EUR", "€", "EURO", "EUROS"):
+                other_currency += 1
                 continue
             if m.amount is not None:
                 amount = parse_amount(cell(r, m.amount), decimal)
@@ -518,6 +554,13 @@ def parse(data: bytes, mapping: dict | None = None) -> ParseResult:
             ))
         if body and not out:
             warnings.append("Aucune opération lisible avec ces colonnes : vérifie la date et le montant.")
+    if other_product:
+        notes.append(f"{other_product} opération{'s' if other_product > 1 else ''} d'un autre produit que "
+                     f"« {main_product} » (épargne, coffre…) ignorée{'s' if other_product > 1 else ''} : "
+                     "exporte ce produit à part pour le suivre comme un compte d'épargne.")
+    if other_currency:
+        notes.append(f"{other_currency} opération{'s' if other_currency > 1 else ''} dans une autre devise que "
+                     f"l'euro ignorée{'s' if other_currency > 1 else ''}.")
 
     balance_cents, balance_source = None, None
     with_balance = [r for r in out if r.balance_cents is not None]
@@ -536,7 +579,105 @@ def parse(data: bytes, mapping: dict | None = None) -> ParseResult:
         format=institution or ("Format générique" if header_row is not None else "Fichier sans en-tête"),
         institution=institution, encoding=encoding, delimiter=delimiter, decimal=decimal,
         date_order=order, header_row=header_row, columns=columns, mapping=m, rows=out, skipped=skipped,
-        balance_cents=balance_cents, balance_source=balance_source, warnings=warnings,
+        balance_cents=balance_cents, balance_source=balance_source, warnings=warnings, notes=notes,
+    )
+
+
+# --------------------------------------------------------------------------- Excel (.xlsx)
+def _xl_cell(v) -> str:
+    if v is None:
+        return ""
+    if isinstance(v, datetime):
+        return v.date().isoformat()
+    if isinstance(v, date):
+        return v.isoformat()
+    if isinstance(v, bool):
+        return str(v)
+    if isinstance(v, int):
+        return str(v)
+    if isinstance(v, float):
+        return str(int(v)) if v.is_integer() else repr(round(v, 6))
+    return clean_spaces(str(v))
+
+
+def xlsx_rows(data: bytes) -> list[list[str]]:
+    """Lignes de la feuille la plus remplie d'un classeur Excel (export « Excel » du Crédit Agricole…)."""
+    try:
+        from openpyxl import load_workbook
+    except ImportError as exc:     # pragma: no cover - dépendance installée avec l'application
+        raise ImportProblem("Lecture des fichiers Excel indisponible : relance l'installation.") from exc
+    try:
+        wb = load_workbook(io.BytesIO(data), read_only=True, data_only=True)
+    except Exception as exc:       # fichier zip qui n'est pas un classeur, classeur protégé…
+        raise ImportProblem("Fichier Excel illisible. Exporte plutôt le relevé en CSV ou OFX.") from exc
+    best: list[list[str]] = []
+    try:
+        for ws in wb.worksheets:
+            rows = []
+            for values in ws.iter_rows(values_only=True):
+                cells = [_xl_cell(v) for v in values]
+                while cells and not cells[-1]:
+                    cells.pop()
+                if any(cells):
+                    rows.append(cells)
+            if len(rows) > len(best):
+                best = rows
+    finally:
+        wb.close()
+    return best
+
+
+# --------------------------------------------------------------------------- OFX (Money / Quicken)
+def _ofx_tag(block: str, name: str) -> str:
+    m = re.search(rf"<{name}>\s*([^<\r\n]*)", block, re.I)
+    return html.unescape(m.group(1).strip()) if m else ""
+
+
+def _ofx_date(text: str) -> date | None:
+    m = re.match(r"(\d{4})(\d{2})(\d{2})", text or "")
+    try:
+        return date(int(m.group(1)), int(m.group(2)), int(m.group(3))) if m else None
+    except ValueError:
+        return None
+
+
+def _ofx_amount(text: str) -> float | None:
+    s = (text or "").strip().replace(" ", "")
+    return parse_amount(s, "," if ("," in s and "." not in s) else ".") if s else None
+
+
+def parse_ofx(text: str, encoding: str) -> ParseResult:
+    """Format standard des logiciels de comptes : une balise par champ, solde inclus."""
+    blocks = re.findall(r"<STMTTRN>(.*?)</STMTTRN>", text, re.S | re.I)
+    if not blocks:      # SGML sans balise fermante
+        blocks = re.split(r"<STMTTRN>", text, flags=re.I)[1:]
+    rows: list[Row] = []
+    skipped = 0
+    for b in blocks:
+        d = _ofx_date(_ofx_tag(b, "DTUSER")) or _ofx_date(_ofx_tag(b, "DTPOSTED"))
+        amount = _ofx_amount(_ofx_tag(b, "TRNAMT"))
+        if d is None or amount is None:
+            skipped += 1
+            continue
+        name, memo = clean_spaces(_ofx_tag(b, "NAME")), clean_spaces(_ofx_tag(b, "MEMO"))
+        label = name or memo or "(sans libellé)"
+        extra = memo if memo and normalize(memo) != normalize(name) else ""
+        rows.append(Row(d.isoformat(), label, extra, to_cents(amount), None, ""))
+    balance = None
+    ledger = re.search(r"<LEDGERBAL>(.*?)(?:</LEDGERBAL>|<AVAILBAL>|</STMTRS>|$)", text, re.S | re.I)
+    if ledger:
+        value = _ofx_amount(_ofx_tag(ledger.group(1), "BALAMT"))
+        balance = to_cents(value) if value is not None else None
+    notes = []
+    currency = _ofx_tag(text, "CURDEF").upper()
+    if currency and currency != "EUR":
+        notes.append(f"Relevé en {currency} : les montants sont importés tels quels.")
+    return ParseResult(
+        format="Fichier OFX", institution="", encoding=encoding, delimiter="OFX", decimal=".", date_order="ymd",
+        header_row=None, columns=["Date", "Libellé", "Détail", "Montant"],
+        mapping=Mapping(date=0, label=1, label_extra=2, amount=3), rows=rows, skipped=skipped,
+        balance_cents=balance, balance_source="fichier OFX" if balance is not None else None,
+        warnings=[] if rows else ["Aucune opération trouvée dans ce fichier OFX."], notes=notes,
     )
 
 

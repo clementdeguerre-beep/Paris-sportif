@@ -97,7 +97,8 @@ def test_missing_columns_gives_warning_not_crash():
 @pytest.mark.parametrize("data, message", [
     (b"", "vide"),
     (b"PK\x03\x04xxxx", "Excel"),
-    (b"<html><body>Session expiree</body></html>", "pas un CSV"),
+    (b"<html><body>Session expiree</body></html>", "page web"),
+    (b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1rest", "xls"),
 ])
 def test_rejected_files(data, message):
     with pytest.raises(csvbank.ImportProblem, match=message):
@@ -125,3 +126,43 @@ def test_parse_date(text, iso):
 def test_us_date_order_detected():
     assert csvbank.detect_date_order(["03/14/2024", "03/02/2024"]) == "mdy"
     assert csvbank.detect_date_order(["14/03/2024", "02/03/2024"]) == "dmy"
+
+
+def test_ofx_banque_postale():
+    res = csvbank.parse(fixture_bytes("banque_postale.ofx"))
+    assert res.format == "Fichier OFX" and res.warnings == []
+    assert amounts(res) == [-2345, 351400, -1999]            # virgule décimale acceptée
+    assert res.rows[0].label == "ACHAT CB MONOPRIX 26.11.26" and res.rows[0].extra == "CARTE NUMERO 123"
+    assert res.rows[1].date == "2026-11-26"
+    assert res.balance_cents == 123456 and res.balance_source == "fichier OFX"
+
+
+def test_xlsx_credit_agricole():
+    import io
+    from datetime import datetime
+    from openpyxl import Workbook
+    wb = Workbook()
+    ws = wb.active
+    ws.append(["Téléchargement du 28/11/2026"])
+    ws.append([])
+    ws.append(["Date", "Libellé", "Débit euros", "Crédit euros"])
+    ws.append([datetime(2026, 11, 27), "PAIEMENT PAR CARTE\nX1234 MONOPRIX 26/11", 23.45, None])
+    ws.append([datetime(2026, 11, 26), "VIREMENT EN VOTRE FAVEUR ACME SAS SALAIRE", None, 3514])
+    buf = io.BytesIO()
+    wb.save(buf)
+    res = csvbank.parse(buf.getvalue())
+    assert res.encoding == "Excel (.xlsx)" and res.institution == "Crédit Agricole"
+    assert amounts(res) == [-2345, 351400]
+    assert res.rows[0].date == "2026-11-27" and res.rows[0].label == "PAIEMENT PAR CARTE X1234 MONOPRIX 26/11"
+
+
+def test_broken_zip_is_explained():
+    with pytest.raises(csvbank.ImportProblem, match="Excel illisible"):
+        csvbank.parse(b"PK\x03\x04 pas vraiment un classeur")
+
+
+def test_revolut_keeps_main_product_and_euros():
+    res = csvbank.parse(fixture_bytes("revolut_mixte.csv"))
+    assert amounts(res) == [-2345, -20000, -1890]        # épargne et dollars écartés
+    assert len(res.notes) == 2 and res.warnings == []
+    assert res.balance_cents == 75765
