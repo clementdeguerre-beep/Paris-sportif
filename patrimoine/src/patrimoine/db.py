@@ -1,0 +1,122 @@
+"""Base SQLite (un seul fichier, dans le dossier de données de l'utilisateur).
+
+Les montants sont stockés en centimes (entiers) : pas d'erreurs d'arrondi en additionnant
+des milliers d'opérations.
+"""
+from __future__ import annotations
+
+import os
+import sqlite3
+from pathlib import Path
+
+from patrimoine import config
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS settings (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL                       -- JSON
+);
+CREATE TABLE IF NOT EXISTS accounts (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    name          TEXT NOT NULL,
+    institution   TEXT NOT NULL DEFAULT '',
+    type          TEXT NOT NULL DEFAULT 'courant',
+    balance_cents INTEGER NOT NULL DEFAULT 0, -- solde connu à balance_date (ancre)
+    balance_date  TEXT NOT NULL,
+    balance_known INTEGER NOT NULL DEFAULT 1,
+    created_at    TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS imports (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    filename   TEXT NOT NULL DEFAULT '',
+    format     TEXT NOT NULL DEFAULT '',
+    rows       INTEGER NOT NULL,
+    added      INTEGER NOT NULL,
+    duplicates INTEGER NOT NULL,
+    date_min   TEXT,
+    date_max   TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS transactions (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    account_id      INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    date            TEXT NOT NULL,
+    label           TEXT NOT NULL,
+    extra           TEXT NOT NULL DEFAULT '',
+    amount_cents    INTEGER NOT NULL,
+    category        TEXT NOT NULL,
+    category_source TEXT NOT NULL DEFAULT 'auto',   -- auto | regle | manuel
+    bank_category   TEXT NOT NULL DEFAULT '',
+    note            TEXT NOT NULL DEFAULT '',
+    dedupe_key      TEXT NOT NULL,
+    import_id       INTEGER REFERENCES imports(id) ON DELETE SET NULL,
+    created_at      TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS tx_account_date ON transactions(account_id, date);
+CREATE INDEX IF NOT EXISTS tx_date ON transactions(date);
+CREATE INDEX IF NOT EXISTS tx_dedupe ON transactions(account_id, dedupe_key);
+CREATE TABLE IF NOT EXISTS holdings (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    account_id     INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    name           TEXT NOT NULL,
+    code           TEXT NOT NULL DEFAULT '',
+    asset_class    TEXT NOT NULL DEFAULT 'actions',
+    quantity       REAL,
+    unit_price     REAL,
+    pru            REAL,
+    value_cents    INTEGER NOT NULL DEFAULT 0,
+    invested_cents INTEGER,
+    fees_pct       REAL NOT NULL DEFAULT 0,
+    updated_at     TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS valuations (
+    account_id  INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    date        TEXT NOT NULL,
+    value_cents INTEGER NOT NULL,
+    PRIMARY KEY (account_id, date)
+);
+CREATE TABLE IF NOT EXISTS rules (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    pattern    TEXT NOT NULL,
+    category   TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS budgets (
+    category     TEXT PRIMARY KEY,
+    amount_cents INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS goals (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    name          TEXT NOT NULL,
+    target_cents  INTEGER NOT NULL,
+    saved_cents   INTEGER NOT NULL DEFAULT 0,
+    account_id    INTEGER REFERENCES accounts(id) ON DELETE SET NULL,
+    deadline      TEXT,
+    monthly_cents INTEGER NOT NULL DEFAULT 0,
+    created_at    TEXT NOT NULL
+);
+"""
+
+TABLES = ["settings", "accounts", "imports", "transactions", "holdings", "valuations", "rules", "budgets", "goals"]
+
+
+def connect(path: Path | str | None = None) -> sqlite3.Connection:
+    path = Path(path) if path else config.db_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(path.parent, 0o700)       # données financières : lisibles par soi seul
+    except OSError:
+        pass
+    new = not path.exists()
+    con = sqlite3.connect(path, check_same_thread=False, timeout=10)
+    con.row_factory = sqlite3.Row
+    con.execute("PRAGMA foreign_keys = ON")
+    con.execute("PRAGMA journal_mode = WAL")
+    con.executescript(SCHEMA)
+    if new:
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+    return con

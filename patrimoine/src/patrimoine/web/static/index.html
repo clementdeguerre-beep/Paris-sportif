@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Patrimoine</title>
+  <link rel="icon" href="/static/icone.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/app.css?v=__VERSION__">
+</head>
+<body>
+  <div class="app">
+    <nav class="sidebar" aria-label="Navigation principale">
+      <a class="brand" href="#/apercu" aria-label="Patrimoine, vue d'ensemble">
+        <span class="brand-mark" aria-hidden="true">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M3 17l6-6 4 4 8-8"/><path d="M14 7h7v7"/></svg>
+        </span>
+        <span>Patrimoine</span>
+      </a>
+      <div class="nav" id="nav"></div>
+      <div class="sync-card" id="sync-card"></div>
+      <p class="privacy" id="privacy"></p>
+    </nav>
+    <main id="main" tabindex="-1"><div class="loading">Chargement…</div></main>
+  </div>
+  <div id="modal-root"></div>
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <div id="tooltip" class="tooltip" hidden></div>
+  <script src="/static/app.js?v=__VERSION__"></script>
+</body>
+</html>

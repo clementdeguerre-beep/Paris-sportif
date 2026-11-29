@@ -1,0 +1,500 @@
+"""Lecture et écriture des données : réglages, comptes, opérations, règles, budgets,
+placements et objectifs."""
+from __future__ import annotations
+
+import json
+import sqlite3
+from collections import Counter
+from datetime import date, datetime
+
+from patrimoine import categories as cats
+from patrimoine.categories import Categorizer, Rule
+from patrimoine.importers.csvbank import Row, dedupe_key
+from patrimoine.textutil import normalize, pretty_label, suggested_pattern
+
+ACCOUNT_TYPES = {
+    "courant": "Compte courant",
+    "epargne": "Livret / épargne",
+    "investissement": "PEA / compte-titres / PER",
+    "assurance-vie": "Assurance-vie",
+    "crypto": "Crypto",
+    "immobilier": "Immobilier",
+    "credit": "Crédit / emprunt",
+    "autre": "Autre",
+}
+# classes d'actifs, dans l'ordre fixe des couleurs de l'interface
+ASSET_CLASSES = {
+    "actions": "Actions & ETF",
+    "obligations": "Obligations & fonds euros",
+    "epargne": "Livrets & épargne",
+    "crypto": "Crypto",
+    "immobilier": "Immobilier",
+    "liquidites": "Liquidités",
+    "autres": "Autres",
+}
+ACCOUNT_DEFAULT_CLASS = {
+    "courant": "liquidites", "epargne": "epargne", "investissement": "actions", "assurance-vie": "obligations",
+    "crypto": "crypto", "immobilier": "immobilier", "autre": "autres", "credit": None,
+}
+DEFAULT_SETTINGS = {
+    "prenom": "",
+    "objectif_epargne": 20,          # % des revenus
+    "fonds_urgence_mois": 6,         # mois de dépenses
+    "rendement_annuel": 5.0,         # % par an, projections et coût des frais
+    "taux_retrait": 4.0,             # % par an, indépendance financière
+    "allocation_cible": {"actions": 50, "obligations": 15, "epargne": 20, "crypto": 5, "immobilier": 0,
+                         "liquidites": 10, "autres": 0},
+}
+
+
+def now_iso() -> str:
+    return datetime.now().isoformat(timespec="seconds")
+
+
+def today() -> date:
+    return date.today()
+
+
+def euros(cents: int | None) -> float | None:
+    return None if cents is None else round(cents / 100, 2)
+
+
+def cents(value: float | int | None) -> int | None:
+    return None if value is None else int(round(float(value) * 100))
+
+
+# --------------------------------------------------------------------------- réglages
+def get_settings(con: sqlite3.Connection) -> dict:
+    out = json.loads(json.dumps(DEFAULT_SETTINGS))
+    for row in con.execute("SELECT key, value FROM settings"):
+        try:
+            out[row["key"]] = json.loads(row["value"])
+        except ValueError:
+            pass
+    return out
+
+
+def set_settings(con: sqlite3.Connection, updates: dict) -> dict:
+    for key, value in updates.items():
+        if key not in DEFAULT_SETTINGS:
+            raise ValueError(f"Réglage inconnu : {key}")
+        con.execute("INSERT INTO settings(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    (key, json.dumps(value)))
+    con.commit()
+    return get_settings(con)
+
+
+# --------------------------------------------------------------------------- comptes
+def list_accounts(con: sqlite3.Connection) -> list[dict]:
+    rows = con.execute("""
+        SELECT a.*, (SELECT COUNT(*) FROM transactions t WHERE t.account_id = a.id) AS tx_count,
+               (SELECT MAX(date) FROM transactions t WHERE t.account_id = a.id) AS last_tx,
+               (SELECT COUNT(*) FROM holdings h WHERE h.account_id = a.id) AS holding_count,
+               (SELECT MAX(created_at) FROM imports i WHERE i.account_id = a.id) AS last_import
+        FROM accounts a ORDER BY a.id""").fetchall()
+    return [dict(r) for r in rows]
+
+
+def get_account(con: sqlite3.Connection, account_id: int) -> dict:
+    row = con.execute("SELECT * FROM accounts WHERE id = ?", (account_id,)).fetchone()
+    if row is None:
+        raise KeyError(f"Compte {account_id} introuvable")
+    return dict(row)
+
+
+def _signed_balance(kind: str, balance_cents: int) -> int:
+    # un crédit se saisit en « capital restant dû » : c'est une dette
+    return -abs(balance_cents) if kind == "credit" else balance_cents
+
+
+def create_account(con: sqlite3.Connection, name: str, institution: str = "", kind: str = "courant",
+                   balance_cents: int | None = None, on: date | None = None) -> int:
+    if kind not in ACCOUNT_TYPES:
+        raise ValueError(f"Type de compte inconnu : {kind}")
+    on = on or today()
+    known = balance_cents is not None
+    bal = _signed_balance(kind, balance_cents or 0)
+    cur = con.execute(
+        "INSERT INTO accounts(name, institution, type, balance_cents, balance_date, balance_known, created_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (name.strip() or "Compte", institution.strip(), kind, bal, on.isoformat(), int(known), now_iso()))
+    account_id = cur.lastrowid
+    if known:
+        upsert_valuation(con, account_id, on, bal)
+    con.commit()
+    return account_id
+
+
+def update_account(con: sqlite3.Connection, account_id: int, *, name: str | None = None,
+                   institution: str | None = None, kind: str | None = None,
+                   balance_cents: int | None = None, on: date | None = None) -> None:
+    acc = get_account(con, account_id)
+    if kind is not None and kind not in ACCOUNT_TYPES:
+        raise ValueError(f"Type de compte inconnu : {kind}")
+    con.execute("UPDATE accounts SET name = ?, institution = ?, type = ? WHERE id = ?",
+                ((name if name is not None else acc["name"]).strip() or acc["name"],
+                 (institution if institution is not None else acc["institution"]).strip(),
+                 kind or acc["type"], account_id))
+    if balance_cents is not None:
+        set_balance(con, account_id, balance_cents, on or today(), commit=False)
+    con.commit()
+
+
+def set_balance(con: sqlite3.Connection, account_id: int, balance_cents: int, on: date, commit: bool = True) -> None:
+    acc = get_account(con, account_id)
+    bal = _signed_balance(acc["type"], balance_cents)
+    con.execute("UPDATE accounts SET balance_cents = ?, balance_date = ?, balance_known = 1 WHERE id = ?",
+                (bal, on.isoformat(), account_id))
+    upsert_valuation(con, account_id, on, bal)
+    if commit:
+        con.commit()
+
+
+def delete_account(con: sqlite3.Connection, account_id: int) -> None:
+    get_account(con, account_id)
+    con.execute("DELETE FROM accounts WHERE id = ?", (account_id,))
+    con.commit()
+
+
+def upsert_valuation(con: sqlite3.Connection, account_id: int, on: date, value_cents: int) -> None:
+    con.execute("INSERT INTO valuations(account_id, date, value_cents) VALUES (?, ?, ?) "
+                "ON CONFLICT(account_id, date) DO UPDATE SET value_cents = excluded.value_cents",
+                (account_id, on.isoformat(), value_cents))
+
+
+# --------------------------------------------------------------------------- règles et classement
+def list_rules(con: sqlite3.Connection) -> list[dict]:
+    return [dict(r) | {"category_label": cats.label(r["category"])}
+            for r in con.execute("SELECT * FROM rules ORDER BY id DESC")]
+
+
+def categorizer(con: sqlite3.Connection) -> Categorizer:
+    rules = [Rule(r["pattern"], r["category"], None, True, r["id"]) for r in con.execute("SELECT * FROM rules")]
+    return Categorizer(rules)
+
+
+def add_rule(con: sqlite3.Connection, pattern: str, category: str, apply: bool = True) -> dict:
+    if category not in cats.BY_ID:
+        raise ValueError(f"Catégorie inconnue : {category}")
+    if not normalize(pattern.rstrip("*")):
+        raise ValueError("Le motif est vide.")
+    cur = con.execute("INSERT INTO rules(pattern, category, created_at) VALUES (?, ?, ?)",
+                      (pattern.strip().upper(), category, now_iso()))
+    updated = recategorize(con) if apply else 0
+    con.commit()
+    return {"id": cur.lastrowid, "updated": updated}
+
+
+def delete_rule(con: sqlite3.Connection, rule_id: int) -> int:
+    con.execute("DELETE FROM rules WHERE id = ?", (rule_id,))
+    updated = recategorize(con)
+    con.commit()
+    return updated
+
+
+def recategorize(con: sqlite3.Connection) -> int:
+    """Reclasse les opérations non corrigées à la main ; renvoie le nombre de changements."""
+    cz = categorizer(con)
+    changed = 0
+    rows = con.execute("SELECT id, label, extra, amount_cents, bank_category, category, category_source "
+                       "FROM transactions WHERE category_source != 'manuel'").fetchall()
+    for r in rows:
+        cat, source = cz.categorize(f"{r['label']} {r['extra']}", r["amount_cents"], r["bank_category"])
+        if cat != r["category"] or source != r["category_source"]:
+            con.execute("UPDATE transactions SET category = ?, category_source = ? WHERE id = ?", (cat, source, r["id"]))
+            changed += 1
+    return changed
+
+
+# --------------------------------------------------------------------------- opérations
+def import_rows(con: sqlite3.Connection, account_id: int, rows: list[Row], *, filename: str = "",
+                fmt: str = "", balance_cents: int | None = None, balance_on: date | None = None) -> dict:
+    """Ajoute les opérations d'un relevé en sautant celles déjà présentes.
+
+    Deux opérations identiques le même jour (deux cafés à 2,50 €) sont gardées : on compare
+    le nombre d'occurrences dans le fichier à celui déjà en base.
+    """
+    acc = get_account(con, account_id)
+    if not rows:
+        return {"added": 0, "duplicates": 0, "rows": 0}
+    dmin, dmax = min(r.date for r in rows), max(r.date for r in rows)
+    existing = Counter({r["dedupe_key"]: r["n"] for r in con.execute(
+        "SELECT dedupe_key, COUNT(*) AS n FROM transactions WHERE account_id = ? AND date BETWEEN ? AND ? "
+        "GROUP BY dedupe_key", (account_id, dmin, dmax))})
+    seen: Counter = Counter()
+    cz = categorizer(con)
+    cur = con.execute("INSERT INTO imports(account_id, filename, format, rows, added, duplicates, date_min, date_max, "
+                      "created_at) VALUES (?, ?, ?, ?, 0, 0, ?, ?, ?)",
+                      (account_id, filename, fmt, len(rows), dmin, dmax, now_iso()))
+    import_id = cur.lastrowid
+    added = 0
+    stamp = now_iso()
+    for r in rows:
+        key = dedupe_key(r.date, r.amount_cents, r.label)
+        seen[key] += 1
+        if seen[key] <= existing.get(key, 0):
+            continue
+        cat, source = cz.categorize(f"{r.label} {r.extra}", r.amount_cents, r.bank_category)
+        con.execute("INSERT INTO transactions(account_id, date, label, extra, amount_cents, category, category_source, "
+                    "bank_category, dedupe_key, import_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (account_id, r.date, r.label, r.extra, r.amount_cents, cat, source, r.bank_category, key,
+                     import_id, stamp))
+        added += 1
+    duplicates = len(rows) - added
+    con.execute("UPDATE imports SET added = ?, duplicates = ? WHERE id = ?", (added, duplicates, import_id))
+    # solde : celui donné par l'utilisateur, sinon celui du fichier s'il est plus récent que l'ancre actuelle
+    if balance_cents is not None:
+        on = balance_on or date.fromisoformat(dmax)
+        if balance_on is not None or not acc["balance_known"] or on.isoformat() >= acc["balance_date"]:
+            set_balance(con, account_id, balance_cents, on, commit=False)
+    elif not acc["balance_known"]:
+        # solde inconnu : on ancre à 0 à la dernière opération ; l'interface invite à le renseigner
+        con.execute("UPDATE accounts SET balance_date = ? WHERE id = ?", (dmax, account_id))
+    con.commit()
+    return {"added": added, "duplicates": duplicates, "rows": len(rows), "import_id": import_id,
+            "date_min": dmin, "date_max": dmax}
+
+
+def _tx_dict(r: sqlite3.Row) -> dict:
+    d = dict(r)
+    d["amount"] = euros(d.pop("amount_cents"))
+    d["pretty"] = pretty_label(d["label"])
+    d["pattern"] = suggested_pattern(f"{d['label']}")
+    d["category_label"] = cats.label(d["category"])
+    d["kind"] = cats.kind(d["category"])
+    return d
+
+
+def list_transactions(con: sqlite3.Connection, *, month: str | None = None, q: str = "", category: str = "",
+                      account_id: int | None = None, kind: str = "", limit: int = 100, offset: int = 0) -> dict:
+    where, params = [], []
+    if month:
+        where.append("t.date LIKE ?")
+        params.append(f"{month}-%")
+    if category:
+        where.append("t.category = ?")
+        params.append(category)
+    if kind:
+        ids = [c.id for c in cats.CATEGORIES if c.kind == kind]
+        where.append(f"t.category IN ({','.join('?' * len(ids))})")
+        params += ids
+    if account_id:
+        where.append("t.account_id = ?")
+        params.append(account_id)
+    sql_where = ("WHERE " + " AND ".join(where)) if where else ""
+    rows = con.execute(f"""SELECT t.id, t.account_id, a.name AS account_name, t.date, t.label, t.extra, t.amount_cents,
+                                  t.category, t.category_source, t.note
+                           FROM transactions t JOIN accounts a ON a.id = t.account_id {sql_where}
+                           ORDER BY t.date DESC, t.id DESC""", params).fetchall()
+    if q:
+        needle = normalize(q)
+        rows = [r for r in rows if needle in normalize(f"{r['label']} {r['extra']} {r['note']}")
+                or needle in normalize(cats.label(r["category"]))]
+    total = len(rows)
+    total_cents = sum(r["amount_cents"] for r in rows)
+    return {"total": total, "sum": euros(total_cents), "items": [_tx_dict(r) for r in rows[offset:offset + limit]]}
+
+
+def update_transaction(con: sqlite3.Connection, tx_id: int, *, category: str | None = None,
+                       note: str | None = None) -> dict:
+    row = con.execute("SELECT * FROM transactions WHERE id = ?", (tx_id,)).fetchone()
+    if row is None:
+        raise KeyError(f"Opération {tx_id} introuvable")
+    if category is not None:
+        if category not in cats.BY_ID:
+            raise ValueError(f"Catégorie inconnue : {category}")
+        con.execute("UPDATE transactions SET category = ?, category_source = 'manuel' WHERE id = ?", (category, tx_id))
+    if note is not None:
+        con.execute("UPDATE transactions SET note = ? WHERE id = ?", (note.strip()[:500], tx_id))
+    con.commit()
+    out = con.execute("""SELECT t.id, t.account_id, a.name AS account_name, t.date, t.label, t.extra, t.amount_cents,
+                                t.category, t.category_source, t.note
+                         FROM transactions t JOIN accounts a ON a.id = t.account_id WHERE t.id = ?""",
+                      (tx_id,)).fetchone()
+    return _tx_dict(out)
+
+
+def delete_transaction(con: sqlite3.Connection, tx_id: int) -> None:
+    con.execute("DELETE FROM transactions WHERE id = ?", (tx_id,))
+    con.commit()
+
+
+def add_manual_transaction(con: sqlite3.Connection, account_id: int, on: date, label: str, amount_cents: int,
+                           category: str | None = None) -> int:
+    get_account(con, account_id)
+    if category is None:
+        category, source = categorizer(con).categorize(label, amount_cents)
+    else:
+        if category not in cats.BY_ID:
+            raise ValueError(f"Catégorie inconnue : {category}")
+        source = "manuel"
+    cur = con.execute("INSERT INTO transactions(account_id, date, label, amount_cents, category, category_source, "
+                      "dedupe_key, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                      (account_id, on.isoformat(), label.strip(), amount_cents, category, source,
+                       dedupe_key(on.isoformat(), amount_cents, label), now_iso()))
+    con.commit()
+    return cur.lastrowid
+
+
+# --------------------------------------------------------------------------- budgets
+def get_budgets(con: sqlite3.Connection) -> dict[str, int]:
+    return {r["category"]: r["amount_cents"] for r in con.execute("SELECT * FROM budgets")}
+
+
+def set_budgets(con: sqlite3.Connection, budgets: dict[str, float | None]) -> dict[str, int]:
+    for cat, amount in budgets.items():
+        if cat not in cats.BY_ID or cats.kind(cat) != "depense":
+            raise ValueError(f"Pas de budget possible pour : {cat}")
+        if amount is None or float(amount) <= 0:
+            con.execute("DELETE FROM budgets WHERE category = ?", (cat,))
+        else:
+            con.execute("INSERT INTO budgets(category, amount_cents) VALUES (?, ?) "
+                        "ON CONFLICT(category) DO UPDATE SET amount_cents = excluded.amount_cents", (cat, cents(amount)))
+    con.commit()
+    return get_budgets(con)
+
+
+# --------------------------------------------------------------------------- placements
+def _holding_value(quantity: float | None, unit_price: float | None, value_cents: int | None) -> int:
+    if quantity is not None and unit_price is not None:
+        return int(round(quantity * unit_price * 100))
+    return int(value_cents or 0)
+
+
+def list_holdings(con: sqlite3.Connection) -> list[dict]:
+    rows = con.execute("SELECT h.*, a.name AS account_name, a.type AS account_type FROM holdings h "
+                       "JOIN accounts a ON a.id = h.account_id ORDER BY h.value_cents DESC").fetchall()
+    return [dict(r) for r in rows]
+
+
+def save_holding(con: sqlite3.Connection, data: dict, holding_id: int | None = None, on: date | None = None) -> int:
+    account_id = int(data["account_id"])
+    acc = get_account(con, account_id)
+    if acc["type"] in ("courant", "credit"):
+        raise ValueError("Les lignes de placement vont sur un compte d'investissement, une assurance-vie, "
+                         "un compte crypto, un livret ou un bien immobilier.")
+    asset_class = data.get("asset_class") or ACCOUNT_DEFAULT_CLASS.get(acc["type"]) or "autres"
+    if asset_class not in ASSET_CLASSES:
+        raise ValueError(f"Classe d'actif inconnue : {asset_class}")
+    qty = data.get("quantity")
+    price = data.get("unit_price")
+    qty = float(qty) if qty not in (None, "") else None
+    price = float(price) if price not in (None, "") else None
+    pru = float(data["pru"]) if data.get("pru") not in (None, "") else None
+    value_cents = _holding_value(qty, price, cents(data.get("value")) if data.get("value") not in (None, "") else None)
+    invested = data.get("invested")
+    invested_cents = cents(invested) if invested not in (None, "") else (
+        int(round(qty * pru * 100)) if qty is not None and pru is not None else None)
+    fees = float(data.get("fees_pct") or 0)
+    values = (account_id, (data.get("name") or "").strip() or "Placement", (data.get("code") or "").strip().upper(),
+              asset_class, qty, price, pru, value_cents, invested_cents, fees, now_iso())
+    if holding_id is None:
+        cur = con.execute("INSERT INTO holdings(account_id, name, code, asset_class, quantity, unit_price, pru, "
+                          "value_cents, invested_cents, fees_pct, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                          values)
+        holding_id = cur.lastrowid
+        old_account = None
+    else:
+        old = con.execute("SELECT account_id FROM holdings WHERE id = ?", (holding_id,)).fetchone()
+        if old is None:
+            raise KeyError(f"Ligne {holding_id} introuvable")
+        old_account = old["account_id"]
+        con.execute("UPDATE holdings SET account_id = ?, name = ?, code = ?, asset_class = ?, quantity = ?, "
+                    "unit_price = ?, pru = ?, value_cents = ?, invested_cents = ?, fees_pct = ?, updated_at = ? "
+                    "WHERE id = ?", values + (holding_id,))
+    refresh_from_holdings(con, account_id, on)
+    if old_account and old_account != account_id:
+        refresh_from_holdings(con, old_account, on)
+    con.commit()
+    return holding_id
+
+
+def delete_holding(con: sqlite3.Connection, holding_id: int, on: date | None = None) -> None:
+    row = con.execute("SELECT account_id FROM holdings WHERE id = ?", (holding_id,)).fetchone()
+    if row is None:
+        return
+    con.execute("DELETE FROM holdings WHERE id = ?", (holding_id,))
+    refresh_from_holdings(con, row["account_id"], on)
+    con.commit()
+
+
+def refresh_from_holdings(con: sqlite3.Connection, account_id: int, on: date | None = None) -> None:
+    """La valeur d'un compte qui a des lignes = somme des lignes ; on garde la trace du jour."""
+    total = con.execute("SELECT COALESCE(SUM(value_cents), 0) AS s, COUNT(*) AS n FROM holdings WHERE account_id = ?",
+                        (account_id,)).fetchone()
+    if not total["n"]:
+        return
+    on = on or today()
+    con.execute("UPDATE accounts SET balance_cents = ?, balance_date = ?, balance_known = 1 WHERE id = ?",
+                (total["s"], on.isoformat(), account_id))
+    upsert_valuation(con, account_id, on, total["s"])
+
+
+# --------------------------------------------------------------------------- objectifs
+def list_goals(con: sqlite3.Connection) -> list[dict]:
+    return [dict(r) for r in con.execute("SELECT * FROM goals ORDER BY id")]
+
+
+def save_goal(con: sqlite3.Connection, data: dict, goal_id: int | None = None) -> int:
+    name = (data.get("name") or "").strip()
+    if not name:
+        raise ValueError("Donne un nom à l'objectif.")
+    target = cents(data.get("target"))
+    if not target or target <= 0:
+        raise ValueError("Le montant visé doit être positif.")
+    account_id = int(data["account_id"]) if data.get("account_id") not in (None, "", 0, "0") else None
+    if account_id:
+        get_account(con, account_id)
+    deadline = data.get("deadline") or None
+    if deadline:
+        deadline = str(deadline)[:7]
+        date.fromisoformat(deadline + "-01")
+    values = (name, target, cents(data.get("saved") or 0), account_id, deadline, cents(data.get("monthly") or 0))
+    if goal_id is None:
+        cur = con.execute("INSERT INTO goals(name, target_cents, saved_cents, account_id, deadline, monthly_cents, "
+                          "created_at) VALUES (?, ?, ?, ?, ?, ?, ?)", values + (now_iso(),))
+        goal_id = cur.lastrowid
+    else:
+        con.execute("UPDATE goals SET name = ?, target_cents = ?, saved_cents = ?, account_id = ?, deadline = ?, "
+                    "monthly_cents = ? WHERE id = ?", values + (goal_id,))
+    con.commit()
+    return goal_id
+
+
+def delete_goal(con: sqlite3.Connection, goal_id: int) -> None:
+    con.execute("DELETE FROM goals WHERE id = ?", (goal_id,))
+    con.commit()
+
+
+# --------------------------------------------------------------------------- sauvegarde
+def export_all(con: sqlite3.Connection) -> dict:
+    from patrimoine import __version__
+    from patrimoine.db import TABLES
+    return {"application": "patrimoine", "version": __version__, "exported_at": now_iso(),
+            "tables": {t: [dict(r) for r in con.execute(f"SELECT * FROM {t}")] for t in TABLES}}
+
+
+def wipe(con: sqlite3.Connection) -> None:
+    from patrimoine.db import TABLES
+    for t in reversed(TABLES):
+        con.execute(f"DELETE FROM {t}")
+    con.execute("DELETE FROM sqlite_sequence")
+    con.commit()
+
+
+def restore_all(con: sqlite3.Connection, data: dict) -> dict:
+    from patrimoine.db import TABLES
+    if not isinstance(data, dict) or data.get("application") != "patrimoine" or "tables" not in data:
+        raise ValueError("Ce fichier n'est pas une sauvegarde de Patrimoine.")
+    wipe(con)
+    counts = {}
+    for t in TABLES:   # ordre des tables : les comptes avant ce qui en dépend
+        rows = data["tables"].get(t) or []
+        columns = [r[1] for r in con.execute(f"PRAGMA table_info({t})")]
+        for row in rows:
+            keys = [k for k in row if k in columns]
+            con.execute(f"INSERT INTO {t}({','.join(keys)}) VALUES ({','.join('?' * len(keys))})",
+                        [row[k] for k in keys])
+        counts[t] = len(rows)
+    con.commit()
+    return counts

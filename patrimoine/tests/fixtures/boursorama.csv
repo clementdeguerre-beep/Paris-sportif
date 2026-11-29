@@ -1,0 +1,6 @@
+﻿dateOp;dateVal;label;category;categoryParent;supplierFound;amount;comment;accountNum;accountLabel;accountbalance
+2026-11-27;2026-11-27;"CARTE 26/11/26 MONOPRIX CB*1234";"Alimentation";"Vie quotidienne";"monoprix";-23,45;;00040123456;"BoursoBank";"1 234,56"
+2026-11-26;2026-11-26;"VIR SEPA ACME SAS SALAIRE NOVEMBRE";"Salaires et revenus d'activité";"Revenus";"";"3 514,00";;00040123456;"BoursoBank";"1 234,56"
+2026-11-25;2026-11-25;"PRLV SEPA FREE MOBILE";"Téléphonie";"Abonnements";"free mobile";-19,99;;00040123456;"BoursoBank";"1 234,56"
+2026-11-24;2026-11-24;"CARTE 24/11/26 LE COMPTOIR CB*1234";"Restaurants, bars, discothèques";"Loisirs et sorties";"";-8,50;;00040123456;"BoursoBank";"1 234,56"
+2026-11-24;2026-11-24;"CARTE 24/11/26 LE COMPTOIR CB*1234";"Restaurants, bars, discothèques";"Loisirs et sorties";"";-8,50;;00040123456;"BoursoBank";"1 234,56"

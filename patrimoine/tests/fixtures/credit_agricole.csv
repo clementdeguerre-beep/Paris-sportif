@@ -1,0 +1,14 @@
+Téléchargement du 28/11/2026;
+
+Compte de Dépôt carte n° 12345678901;
+Solde au 28/11/2026 1 234,56 €
+;
+Liste des opérations du compte entre le 01/11/2026 et le 28/11/2026;
+;
+Date;Libellé;Débit euros;Crédit euros;
+27/11/2026;"PAIEMENT PAR CARTE       
+ X1234 MONOPRIX 26/11    ";23,45;;
+26/11/2026;"VIREMENT EN VOTRE FAVEUR 
+ ACME SAS SALAIRE        ";;3 514,00;
+25/11/2026;"PRELEVEMENT              
+ FREE MOBILE             ";19,99;;
