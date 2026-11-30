@@ -28,6 +28,8 @@ from patrimoine import __version__, analytics, config, db, demo, store
 from patrimoine import categories as cats
 from patrimoine.importers import csvbank
 from patrimoine.sync import enablebanking as eb
+from patrimoine.web import verrou_api
+from patrimoine.web.guard import Guard
 
 log = logging.getLogger("patrimoine")
 
@@ -86,37 +88,12 @@ app = FastAPI(title="Patrimoine", docs_url=None, redoc_url=None, openapi_url=Non
 app.mount("/static", StaticFiles(directory=STATIC), name="static")
 
 # --------------------------------------------------------------------------- protections du serveur local
-# Un site malveillant ouvert dans le même navigateur ne doit ni lire ni modifier les données :
 # - noms d'hôte autorisés : bloque le « DNS rebinding » (un domaine qui pointe soudain vers 127.0.0.1) ;
-# - requêtes de modification acceptées seulement depuis l'application elle-même (anti-CSRF) ;
-# - en-têtes de sécurité : scripts de l'application seulement, aucune connexion vers l'extérieur,
-#   pas d'affichage dans un cadre, pas de mise en cache des réponses de l'API.
+# - guard.py : anti-CSRF, verrou (jeton obligatoire sur /api), taille des requêtes, en-têtes de sécurité.
 ALLOWED_HOSTS = ["localhost", "127.0.0.1", "penguin.linux.test"]
-CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
-       "font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; "
-       "frame-ancestors 'none'")
-
-
-@app.middleware("http")
-async def same_origin_and_headers(request: Request, call_next):
-    if request.method not in ("GET", "HEAD", "OPTIONS"):
-        host = request.headers.get("host", "")
-        origin = request.headers.get("origin")
-        if (request.headers.get("sec-fetch-site") == "cross-site"
-                or (origin and origin not in (f"http://{host}", f"https://{host}"))):
-            return JSONResponse({"detail": "Requête refusée : elle ne vient pas de l'application Patrimoine."},
-                                status_code=403)
-    response = await call_next(request)
-    response.headers["Content-Security-Policy"] = CSP
-    response.headers["X-Content-Type-Options"] = "nosniff"
-    response.headers["X-Frame-Options"] = "DENY"
-    response.headers["Referrer-Policy"] = "no-referrer"
-    if request.url.path.startswith("/api/"):
-        response.headers["Cache-Control"] = "no-store"
-    return response
-
-
-app.add_middleware(TrustedHostMiddleware, allowed_hosts=ALLOWED_HOSTS)
+app.include_router(verrou_api.router)
+app.add_middleware(Guard)
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=ALLOWED_HOSTS)     # ajouté en dernier : passe en premier
 
 
 def get_con():
@@ -477,6 +454,9 @@ def settings(con=Depends(get_con)) -> dict:
 
 @app.put("/api/settings")
 def put_settings(body: dict[str, Any], con=Depends(get_con)) -> dict:
+    # la connexion bancaire se règle par /api/banques/config, qui vérifie l'identifiant et l'adresse de retour
+    if any(k in store.BANK_SETTINGS for k in body):
+        raise HTTPException(400, "La connexion bancaire se règle dans Comptes → Connexion automatique.")
     try:
         return store.set_settings(con, body)
     except ValueError as exc:

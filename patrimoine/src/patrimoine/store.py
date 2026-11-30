@@ -476,16 +476,18 @@ def export_all(con: sqlite3.Connection) -> dict:
             "tables": {t: [dict(r) for r in con.execute(f"SELECT * FROM {t}")] for t in BACKUP_TABLES}}
 
 
-def wipe(con: sqlite3.Connection, keep_settings: bool = False) -> None:
+def wipe(con: sqlite3.Connection, keep_settings: bool = False, commit: bool = True) -> None:
     """Efface les données. keep_settings garde le prénom, les objectifs chiffrés et la configuration
-    de la connexion bancaire (« Tout effacer » et « Effacer la démo »)."""
+    de la connexion bancaire (« Tout effacer » et « Effacer la démo »). Le verrou (tables auth_*) n'est
+    jamais touché."""
     from patrimoine.db import TABLES
     for t in reversed(TABLES):
         if keep_settings and t == "settings":
             continue
         con.execute(f"DELETE FROM {t}")
-    con.execute("DELETE FROM sqlite_sequence")
-    con.commit()
+    con.execute("DELETE FROM sqlite_sequence WHERE name NOT LIKE 'auth_%'")
+    if commit:
+        con.commit()
 
 
 DEMO_FORMAT = "Données de démonstration"
@@ -499,19 +501,51 @@ def data_origin(con: sqlite3.Connection) -> dict:
     return {"demo": demo, "real": real}
 
 
+BANK_SETTINGS = ("eb_app_id", "eb_redirect_url")     # réglés seulement par /api/banques/config
+
+
+def _check_value(table: str, column: str, kind: str, value) -> None:
+    kind = kind.upper()
+    ok = (value is None or (kind.startswith("INTEGER") and isinstance(value, int))
+          or (kind.startswith("REAL") and isinstance(value, (int, float)))
+          or (kind.startswith("TEXT") and isinstance(value, str)))
+    if not ok:
+        raise ValueError(f"Sauvegarde abîmée : valeur inattendue dans {table}.{column}.")
+
+
 def restore_all(con: sqlite3.Connection, data: dict) -> dict:
+    """Remplace les données par celles d'une sauvegarde, en une seule transaction : si le fichier est abîmé,
+    rien n'est effacé. La configuration bancaire en place est gardée (elle ne fait pas partie des sauvegardes)."""
     from patrimoine.db import BACKUP_TABLES
-    if not isinstance(data, dict) or data.get("application") != "patrimoine" or "tables" not in data:
+    if not isinstance(data, dict) or data.get("application") != "patrimoine" or not isinstance(data.get("tables"), dict):
         raise ValueError("Ce fichier n'est pas une sauvegarde de Patrimoine.")
-    wipe(con)
-    counts = {}
-    for t in BACKUP_TABLES:   # ordre des tables : les comptes avant ce qui en dépend
+    plan: dict[str, list[dict]] = {}
+    for t in BACKUP_TABLES:
         rows = data["tables"].get(t) or []
-        columns = [r[1] for r in con.execute(f"PRAGMA table_info({t})")]
-        for row in rows:
-            keys = [k for k in row if k in columns]
-            con.execute(f"INSERT INTO {t}({','.join(keys)}) VALUES ({','.join('?' * len(keys))})",
-                        [row[k] for k in keys])
-        counts[t] = len(rows)
-    con.commit()
+        if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
+            raise ValueError(f"Sauvegarde abîmée : la table « {t} » est illisible. Rien n'a été modifié.")
+        if t == "settings":
+            rows = [r for r in rows if r.get("key") in DEFAULT_SETTINGS and r.get("key") not in BANK_SETTINGS]
+        plan[t] = rows
+    bank = {k: v for k, v in get_settings(con).items() if k in BANK_SETTINGS}
+    counts = {}
+    try:
+        wipe(con, commit=False)
+        for t in BACKUP_TABLES:   # ordre des tables : les comptes avant ce qui en dépend
+            columns = {r[1]: r[2] for r in con.execute(f"PRAGMA table_info({t})")}
+            for row in plan[t]:
+                keys = [k for k in row if k in columns]
+                for k in keys:
+                    _check_value(t, k, columns[k], row[k])
+                con.execute(f"INSERT INTO {t}({','.join(keys)}) VALUES ({','.join('?' * len(keys))})",
+                            [row[k] for k in keys])
+            counts[t] = len(plan[t])
+        for key, value in bank.items():
+            con.execute("INSERT INTO settings(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                        (key, json.dumps(value)))
+        con.commit()
+    except (sqlite3.Error, ValueError, TypeError) as exc:
+        con.rollback()
+        detail = str(exc) if isinstance(exc, ValueError) else f"Sauvegarde abîmée ({exc})."
+        raise ValueError(f"{detail} Rien n'a été modifié.") from exc
     return counts

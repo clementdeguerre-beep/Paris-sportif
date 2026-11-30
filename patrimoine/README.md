@@ -8,7 +8,8 @@ budgets, abonnements, placements, objectifs et indépendance financière. Thème
 > (127.0.0.1), les polices sont incluses et la base de données est rangée dans
 > `~/.local/share/patrimoine`, hors du dossier du code : un `git pull` ou un `git add -A` ne peut
 > ni l'effacer ni la publier. Seule exception, si tu l'actives : la connexion automatique aux
-> banques passe par Enable Banking (voir plus bas).
+> banques passe par Enable Banking (voir plus bas). L'interface est protégée par un **code PIN**
+> (et, si tu veux, la biométrie de l'appareil).
 
 ## Installation
 
@@ -30,8 +31,49 @@ pip install -e ".[dev]"
 patrimoine dashboard          # http://localhost:8502
 ```
 
-Au premier lancement, la page d'accueil propose d'importer un relevé ou de **découvrir
+Au premier lancement, l'application demande de **choisir un code PIN** (voir « Verrouillage »),
+puis la page d'accueil propose de connecter une banque, d'importer un relevé ou de **découvrir
 l'application avec des données de démonstration** (un an de vie financière fictive).
+
+## Verrouillage (code PIN, biométrie)
+
+Patrimoine se verrouille : personne ne voit tes comptes en ouvrant le navigateur de ton ordinateur,
+et aucun programme ne peut lire les données par l'API sans le code. C'est le serveur qui refuse
+toute donnée sans déverrouillage, pas seulement l'écran.
+
+- **Code PIN à 6 chiffres**, choisi au premier lancement. Les codes trop faciles sont refusés
+  (123456, 111111, 121212, 123321, motifs du clavier, dates comme 150389…). Il n'est jamais
+  enregistré : seule son empreinte argon2id (salée) l'est.
+- **Code de secours** (16 caractères), affiché une seule fois à la création : note-le sur papier ou
+  dans un gestionnaire de mots de passe. Il sert si tu oublies le PIN ou s'il est bloqué ; après
+  usage, un nouveau t'est donné.
+- **Biométrie** (facultative) : empreinte ou visage reconnus par l'appareil (capteur du Chromebook,
+  Windows Hello, Touch ID) ou ton téléphone (Face ID, empreinte), grâce aux clés d'accès du
+  navigateur (WebAuthn). La donnée biométrique ne quitte jamais l'appareil : Patrimoine ne garde
+  qu'une clé publique. Elle ne marche qu'à l'adresse `http://localhost:8502` ; si elle échoue ou
+  n'existe pas, le PIN reste proposé.
+- **Essais limités** : après 5 erreurs, attente de 30 s, puis 1 min, 5 min, 15 min, 1 h ; à la
+  10e erreur, le PIN est bloqué et seuls le code de secours ou la biométrie déverrouillent. Les
+  compteurs sont gardés même si l'application redémarre.
+- **Verrouillage automatique** après 5 minutes sans activité (réglable de 1 à 30 min), dès que tu
+  quittes l'onglet (réglable : aussitôt, 1 min ou 5 min), au rechargement de la page et au
+  redémarrage de l'application. Bouton « Verrouiller » dans la barre de gauche.
+- **Réglages → Verrouillage** : modifier le PIN, ajouter ou retirer un appareil biométrique,
+  choisir la méthode proposée en premier, obtenir un nouveau code de secours.
+
+**Code PIN et code de secours perdus** : dans le Terminal Linux,
+
+```bash
+~/Patrimoine/patrimoine/.venv/bin/patrimoine verrou reinitialiser
+```
+
+Le PIN, le code de secours et la biométrie sont effacés ; tes données restent, et l'application
+demande un nouveau PIN à la prochaine ouverture.
+
+Limite à connaître : le verrou protège l'application, pas les fichiers. Quelqu'un qui utilise ta
+session ChromeOS (et donc le Terminal Linux) peut lire la base ou réinitialiser le verrou : ferme
+ou verrouille ta session ChromeOS quand tu t'éloignes. Session fermée, ChromeOS garde tes fichiers
+chiffrés.
 
 ## Les pages
 
@@ -138,7 +180,9 @@ dépenses de sa catégorie ; les gains des sites de paris se déduisent des mise
 
 **Réglages → Exporter une sauvegarde** écrit un fichier JSON de toutes les données (à garder sur
 un support à toi) ; **Restaurer une sauvegarde** le recharge. En ligne de commande :
-`patrimoine export`.
+`patrimoine export`. Le fichier n'est **pas chiffré** : range-le en lieu sûr. Il ne contient ni le
+verrou, ni la clé Enable Banking, ni les connexions bancaires. Une sauvegarde abîmée est refusée
+sans rien modifier.
 
 ## Ligne de commande
 
@@ -149,7 +193,9 @@ un support à toi) ; **Restaurer une sauvegarde** le recharge. En ligne de comma
 | `patrimoine demo` | Charge les données de démonstration (refuse s'il y a déjà des relevés importés) |
 | `patrimoine export [fichier.json]` | Écrit une sauvegarde |
 | `patrimoine info` | Emplacement des données, nombre de comptes et d'opérations |
-| `pytest` | Lance les tests (formats de banques, classement, calculs, API, connexion Enable Banking contre une fausse API) |
+| `patrimoine verrou etat` | État du verrou (PIN actif ou bloqué, biométrie, délai d'inactivité) |
+| `patrimoine verrou reinitialiser` | Code oublié : efface PIN, code de secours et biométrie (les données restent) |
+| `pytest` | Lance les tests (formats de banques, classement, calculs, API, verrou et biométrie, connexion Enable Banking contre une fausse API) |
 
 La variable `PATRIMOINE_HOME` change le dossier des données (utile pour essayer sans toucher aux
 vraies).
@@ -166,8 +212,11 @@ src/patrimoine/
   analytics.py           patrimoine dans le temps, flux du mois, budgets, abonnements, analyse du mois
   demo.py                données de démonstration
   db.py, config.py       base SQLite (montants en centimes) et emplacement des données
+  verrou.py              code PIN (argon2id), code de secours, blocages, sessions, biométrie (WebAuthn)
   web/api.py             API JSON (FastAPI), écoute sur 127.0.0.1
-  web/static/            interface (HTML, CSS, JavaScript sans bibliothèque, graphiques SVG)
+  web/guard.py           garde de toutes les routes : verrou, anti-CSRF, taille des requêtes, en-têtes de sécurité
+  web/verrou_api.py      routes du verrouillage (/api/verrou/…)
+  web/static/            interface (HTML, CSS, JavaScript sans bibliothèque, graphiques SVG) ; verrou.js : écran de verrouillage
 ```
 
 ## Prochaines étapes

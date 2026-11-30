@@ -1,4 +1,4 @@
-"""Ligne de commande : `patrimoine dashboard | demo | import | export | info`."""
+"""Ligne de commande : `patrimoine dashboard | demo | import | export | info | verrou`."""
 from __future__ import annotations
 
 import argparse
@@ -67,6 +67,28 @@ def cmd_info(_: argparse.Namespace) -> None:
     print(f"Données : {config.db_path()}\nComptes : {n_acc}\nOpérations : {n_tx}")
 
 
+def cmd_verrou(args: argparse.Namespace) -> None:
+    from patrimoine import verrou
+    con = db.connect()
+    st = verrou.status(con)
+    if args.action == "etat":
+        if not st["configured"]:
+            print("Aucun code PIN : l'interface en demandera un à la prochaine ouverture.")
+            return
+        pin = st["pin"]
+        etat = ("bloqué (code de secours ou biométrie nécessaire)" if pin["disabled"]
+                else f"en attente {pin['wait']} s" if pin["wait"] else "actif")
+        print(f"Code PIN : {etat} · échecs d'affilée : {pin['failures']} · biométrie : {st['passkeys']} clé(s) "
+              f"· verrouillage après {st['idle_minutes']} min sans activité")
+        return
+    if not args.oui:
+        print("Cela efface le code PIN, le code de secours et la biométrie de Patrimoine (les données restent).")
+        if input("Tape OUI pour confirmer : ").strip() != "OUI":
+            sys.exit("Rien n'a été modifié.")
+    verrou.reset(con)
+    print("Verrou réinitialisé : ouvre Patrimoine et choisis un nouveau code PIN.")
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="patrimoine", description="Tableau de bord de finances personnelles")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -87,6 +109,10 @@ def main(argv: list[str] | None = None) -> None:
     p.set_defaults(func=cmd_export)
     p = sub.add_parser("info", help="où sont les données")
     p.set_defaults(func=cmd_info)
+    p = sub.add_parser("verrou", help="code PIN de l'interface : état, ou réinitialisation si le code est oublié")
+    p.add_argument("action", choices=["etat", "reinitialiser"])
+    p.add_argument("--oui", action="store_true", help="ne pas demander de confirmation")
+    p.set_defaults(func=cmd_verrou)
     args = parser.parse_args(argv)
     args.func(args)
 

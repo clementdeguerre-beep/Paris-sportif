@@ -42,6 +42,13 @@ class ImportProblem(ValueError):
     """Fichier illisible ; le message est affiché tel quel à l'utilisateur."""
 
 
+# garde-fous contre les fichiers piégés (bombe zip, millions de lignes) : un relevé réel en est très loin
+MAX_ROWS = 200_000
+MAX_COLUMNS = 200
+MAX_XLSX_UNPACKED = 200 * 1024 * 1024
+TOO_MANY_ROWS = f"Plus de {MAX_ROWS:,} lignes : découpe le relevé en plusieurs fichiers.".replace(",", "\u202f")
+
+
 @dataclass
 class Mapping:
     date: int | None = None
@@ -142,8 +149,10 @@ def read_rows(text: str, delimiter: str) -> list[list[str]]:
     rows = []
     try:
         for row in reader:
-            cells = [c.strip() for c in row]
+            cells = [c.strip() for c in row[:MAX_COLUMNS]]
             if any(cells):
+                if len(rows) >= MAX_ROWS:
+                    raise ImportProblem(TOO_MANY_ROWS)
                 rows.append(cells)
     except csv.Error as exc:
         raise ImportProblem(f"Le fichier n'est pas un CSV lisible ({exc}).") from exc
@@ -606,6 +615,15 @@ def xlsx_rows(data: bytes) -> list[list[str]]:
         from openpyxl import load_workbook
     except ImportError as exc:     # pragma: no cover - dépendance installée avec l'application
         raise ImportProblem("Lecture des fichiers Excel indisponible : relance l'installation.") from exc
+    import zipfile
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            unpacked = sum(info.file_size for info in archive.infolist())
+    except (zipfile.BadZipFile, OSError) as exc:
+        raise ImportProblem("Fichier Excel illisible. Exporte plutôt le relevé en CSV ou OFX.") from exc
+    if unpacked > MAX_XLSX_UNPACKED:     # quelques Mo compressés qui feraient des Go une fois ouverts
+        raise ImportProblem("Classeur Excel anormalement volumineux une fois décompressé : exporte plutôt le relevé "
+                            "en CSV ou OFX.")
     try:
         wb = load_workbook(io.BytesIO(data), read_only=True, data_only=True)
     except Exception as exc:       # fichier zip qui n'est pas un classeur, classeur protégé…
@@ -614,11 +632,13 @@ def xlsx_rows(data: bytes) -> list[list[str]]:
     try:
         for ws in wb.worksheets:
             rows = []
-            for values in ws.iter_rows(values_only=True):
+            for values in ws.iter_rows(values_only=True, max_col=MAX_COLUMNS):
                 cells = [_xl_cell(v) for v in values]
                 while cells and not cells[-1]:
                     cells.pop()
                 if any(cells):
+                    if len(rows) >= MAX_ROWS:
+                        raise ImportProblem(TOO_MANY_ROWS)
                     rows.append(cells)
             if len(rows) > len(best):
                 best = rows

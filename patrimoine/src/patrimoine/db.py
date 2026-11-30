@@ -120,12 +120,40 @@ CREATE TABLE IF NOT EXISTS goals (
     monthly_cents INTEGER NOT NULL DEFAULT 0,
     created_at    TEXT NOT NULL
 );
+-- verrouillage de l'interface (voir verrou.py) : jamais sauvegardé, restauré ni effacé avec les données
+CREATE TABLE IF NOT EXISTS auth_lock (
+    id                     INTEGER PRIMARY KEY CHECK (id = 1),
+    pin_hash               TEXT,                     -- empreinte argon2id, jamais le code
+    recovery_hash          TEXT,                     -- empreinte argon2id du code de secours
+    pin_failures           INTEGER NOT NULL DEFAULT 0,
+    pin_blocked_until      REAL NOT NULL DEFAULT 0,  -- horodatage (secondes)
+    recovery_failures      INTEGER NOT NULL DEFAULT 0,
+    recovery_blocked_until REAL NOT NULL DEFAULT 0,
+    idle_minutes           INTEGER NOT NULL DEFAULT 5,
+    background_seconds     INTEGER NOT NULL DEFAULT 0,
+    preferred              TEXT NOT NULL DEFAULT 'pin',   -- pin | biometrie
+    webauthn_user_id       TEXT,
+    epoch                  INTEGER NOT NULL DEFAULT 0,    -- change à chaque réinitialisation : sessions invalidées
+    created_at             TEXT,
+    updated_at             TEXT
+);
+CREATE TABLE IF NOT EXISTS auth_passkeys (       -- biométrie : clé publique seulement, rien de biométrique
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    credential_id TEXT NOT NULL UNIQUE,              -- base64url
+    public_key    BLOB NOT NULL,                     -- clé publique COSE
+    sign_count    INTEGER NOT NULL DEFAULT 0,
+    transports    TEXT NOT NULL DEFAULT '[]',
+    name          TEXT NOT NULL,
+    created_at    TEXT NOT NULL,
+    last_used_at  TEXT
+);
 """
 
 TABLES = ["settings", "accounts", "imports", "transactions", "holdings", "valuations", "rules", "budgets", "goals",
           "bank_links", "bank_accounts"]
 # les sauvegardes n'emportent pas les sessions bancaires : on reconnecte la banque après une restauration
 BACKUP_TABLES = [t for t in TABLES if not t.startswith("bank_")]
+# les tables auth_* (verrou) ne figurent dans aucune de ces listes : ni exportées, ni restaurées, ni effacées
 
 
 def connect(path: Path | str | None = None) -> sqlite3.Connection:

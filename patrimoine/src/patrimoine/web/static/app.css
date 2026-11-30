@@ -358,3 +358,70 @@ code { font-family: ui-monospace, "SFMono-Regular", Menlo, monospace; font-size:
   .cols-2, .cols-3 { grid-template-columns: 1fr; }
 }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+
+/* ------------------------------------------------------------------ verrouillage (code PIN, biométrie) */
+body.verrouille { overflow: hidden; }
+body.verrouille .app, body.verrouille #modal-root, body.verrouille #toast, body.verrouille #tooltip { visibility: hidden; }
+.verrou {
+  position: fixed; inset: 0; z-index: 100; overflow-y: auto; display: grid; place-items: center; padding: 28px 16px;
+  background: radial-gradient(900px 520px at 50% -12%, rgba(167, 139, 250, 0.18), transparent 62%), var(--bg);
+}
+.verrou[hidden] { display: none; }
+.verrou-box { width: min(392px, 100%); display: flex; flex-direction: column; align-items: center; gap: 12px; text-align: center; }
+.verrou-mark { width: 46px; height: 46px; border-radius: 14px; background: var(--accent); color: var(--accent-ink); display: grid; place-items: center; box-shadow: 0 10px 30px rgba(167, 139, 250, 0.25); }
+.verrou-box h1 { margin: 6px 0 0; font-family: "Space Grotesk", "Inter", sans-serif; font-size: 25px; letter-spacing: -0.02em; line-height: 1.2; }
+.verrou-sub { margin: 0; color: var(--muted-2); line-height: 1.55; max-width: 36ch; }
+.verrou-body { width: 100%; display: flex; flex-direction: column; align-items: center; gap: 14px; margin-top: 6px; }
+.verrou-links { display: flex; gap: 20px; justify-content: center; flex-wrap: wrap; margin-top: 2px; }
+.verrou-actions { display: flex; flex-direction: column; gap: 10px; width: 100%; }
+.verrou-actions .btn { justify-content: center; min-height: 46px; }
+.verrou-list { margin: 0; padding-left: 20px; text-align: left; color: var(--muted-2); line-height: 1.55; font-size: 13px; display: flex; flex-direction: column; gap: 4px; }
+.verrou-check { display: flex; align-items: center; gap: 10px; font-weight: 500; cursor: pointer; }
+.verrou-check input { width: 18px; height: 18px; accent-color: var(--accent); }
+.verrou-form { display: flex; gap: 10px; width: 100%; }
+.verrou-form .input { flex: 1; min-width: 0; }
+.secours-input { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; letter-spacing: 0.06em; text-transform: uppercase; text-align: center; }
+.secours-code {
+  font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-size: 22px; letter-spacing: 0.08em; padding: 16px 18px;
+  border-radius: 14px; background: var(--card); border: 1px dashed var(--insight-border); user-select: all; word-break: break-all;
+}
+.verrou-help { width: 100%; text-align: left; font-size: 13px; color: var(--muted-2); }
+.verrou-help summary { cursor: pointer; color: var(--muted); }
+.verrou-help code { display: block; margin-top: 6px; padding: 10px 12px; border-radius: 10px; background: var(--card); border: 1px solid var(--border); word-break: break-all; font-size: 12px; }
+.pad { display: flex; flex-direction: column; align-items: center; gap: 10px; width: 100%; }
+.pad-dots { display: flex; gap: 16px; margin: 8px 0 2px; }
+.pad-dots span { width: 15px; height: 15px; border-radius: 50%; border: 2px solid var(--btn-border); transition: background 0.12s, border-color 0.12s, transform 0.12s; }
+.pad-dots span.on { background: var(--accent); border-color: var(--accent); transform: scale(1.06); }
+.pad-dots.shake { animation: pad-shake 0.42s; }
+@keyframes pad-shake { 0%, 100% { transform: translateX(0); } 20% { transform: translateX(-10px); } 40% { transform: translateX(9px); } 60% { transform: translateX(-6px); } 80% { transform: translateX(4px); } }
+.pad-msg { min-height: 20px; font-size: 13px; color: var(--muted-2); line-height: 1.5; max-width: 36ch; text-align: center; }
+.pad-msg.bad { color: var(--serious); }
+.pad-wait { font-size: 13px; font-weight: 600; color: var(--warning); font-variant-numeric: tabular-nums; text-align: center; }
+.pad-wait:empty { display: none; }
+.pad-keys { display: grid; grid-template-columns: repeat(3, 74px); gap: 14px 24px; justify-content: center; margin-top: 4px; }
+.pad-key {
+  width: 74px; height: 74px; border-radius: 50%; border: 1px solid var(--border); background: var(--card); cursor: pointer;
+  font-family: "Space Grotesk", "Inter", sans-serif; font-size: 27px; font-weight: 500; display: grid; place-items: center;
+  transition: background 0.1s, border-color 0.1s, transform 0.06s; touch-action: manipulation; -webkit-tap-highlight-color: transparent;
+}
+.pad-key:hover { background: var(--card-hover); border-color: var(--btn-border); }
+.pad-key:active { transform: scale(0.94); background: var(--nav-active); }
+.pad-key.alt { background: transparent; border-color: transparent; color: var(--muted-2); }
+.pad-key.alt:hover { color: var(--text); background: var(--card); }
+.pad-key:disabled { opacity: 0.35; cursor: not-allowed; transform: none; }
+.pad-spacer { width: 74px; height: 74px; }
+dialog .pad { margin: 4px 0 6px; }
+.nav .nav-lock {
+  display: flex; align-items: center; gap: 12px; min-height: 44px; padding: 0 14px; border-radius: 12px; border: 0; background: none;
+  color: var(--muted-2); font-weight: 500; cursor: pointer; text-align: left; margin-top: 6px;
+}
+.nav .nav-lock:hover { background: var(--card); color: var(--text); }
+@media (max-width: 900px) {
+  .nav .nav-lock { min-height: 40px; padding: 0 10px; margin: 0 0 0 auto; }
+  .nav .nav-lock .label { display: none; }
+}
+@media (max-height: 700px) {
+  .pad-keys { grid-template-columns: repeat(3, 62px); gap: 10px 20px; }
+  .pad-key, .pad-spacer { width: 62px; height: 62px; font-size: 24px; }
+}
+@media (prefers-reduced-motion: reduce) { .pad-dots.shake { animation: none; } }

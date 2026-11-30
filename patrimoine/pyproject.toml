@@ -7,12 +7,19 @@ name = "patrimoine"
 version = "0.1.0"
 description = "Tableau de bord de finances personnelles : comptes, dépenses, budgets, placements et objectifs, en local"
 requires-python = ">=3.11"
+# planchers relevés : les versions plus anciennes ont des vulnérabilités connues (pip-audit, novembre 2026)
 dependencies = [
-    "fastapi>=0.110",
-    "uvicorn>=0.29",
-    "httpx>=0.27",
-    "openpyxl>=3.1",
-    "pyjwt[crypto]>=2.8",
+    "fastapi>=0.120",
+    "starlette>=1.3.1",
+    "uvicorn>=0.35",
+    "h11>=0.16",
+    "httpx>=0.28",
+    "openpyxl>=3.1.5",
+    "defusedxml>=0.7.1",          # lecture des classeurs Excel protégée contre les XML piégés
+    "pyjwt[crypto]>=2.15",
+    "cryptography>=49",
+    "argon2-cffi>=25.1",          # empreinte du code PIN (argon2id)
+    "webauthn>=3.0",              # biométrie : vérification des clés d'accès (WebAuthn)
 ]
 
 [project.optional-dependencies]

@@ -24,6 +24,10 @@ les transmet à Patrimoine sur l'ordinateur de la personne. Elles y sont enregis
 locale (`~/.local/share/patrimoine`), lisible par cette seule personne. Elles ne sont envoyées à
 personne d'autre.
 
+**Protection locale** : l'interface est verrouillée par un code PIN, dont seule une empreinte
+argon2id est enregistrée. La biométrie éventuelle reste dans l'appareil de la personne :
+Patrimoine n'en garde qu'une clé publique, jamais d'image ni d'empreinte.
+
 **Durée** : tant que la personne les garde. L'accord donné à la banque dure au plus 180 jours ;
 il peut être retiré à tout moment, dans Patrimoine (« Retirer » la connexion), dans le panneau
 d'Enable Banking ou auprès de la banque. Les données locales s'effacent depuis Patrimoine

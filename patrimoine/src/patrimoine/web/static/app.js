@@ -76,11 +76,17 @@ function debounce(fn, ms) { let t; return (...a) => { clearTimeout(t); t = setTi
 const toNumber = (v) => { if (v === "" || v === null || v === undefined) return null; const n = Number(String(v).replace(/\s/g, "").replace(",", ".")); return Number.isFinite(n) ? n : null; };
 
 async function api(path, { method = "GET", body } = {}) {
-  const opts = { method, headers: {} };
+  const opts = { method, headers: { ...Verrou.authHeader() }, cache: "no-store" };
   if (body !== undefined) { opts.headers["Content-Type"] = "application/json"; opts.body = JSON.stringify(body); }
   const res = await fetch(path, opts);
   let data = null;
   try { data = await res.json(); } catch { /* réponse vide */ }
+  if (res.status === 401 && data && data.locked) {       // session expirée ou fermée : écran de verrouillage
+    Verrou.expired();
+    const err = new Error("Patrimoine est verrouillé.");
+    err.silent = true;
+    throw err;
+  }
   if (!res.ok) throw new Error((data && (typeof data.detail === "string" ? data.detail : JSON.stringify(data.detail))) || `Erreur ${res.status}`);
   return data;
 }
@@ -93,7 +99,7 @@ function toast(msg, kind = "") {
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => (el.className = "toast"), kind === "error" ? 6000 : 3500);
 }
-const fail = (err) => toast(err.message || String(err), "error");
+const fail = (err) => { if (!err || !err.silent) toast((err && err.message) || String(err), "error"); };
 
 // ====================================================================== icônes (tracés maison, 24×24)
 const ICONS = {
@@ -167,7 +173,8 @@ const catById = (id) => state.meta?.categories.find((c) => c.id === id);
 const catIcon = (id) => catById(id)?.icon || "dots";
 
 function renderNav() {
-  $("#nav").innerHTML = PAGES.map((p) => `<a href="#/${p.id}" title="${p.label}" aria-label="${p.label}" ${p.id === state.page ? 'aria-current="page"' : ""}>${icon(p.icon)}<span class="label">${p.label}</span></a>`).join("");
+  $("#nav").innerHTML = PAGES.map((p) => `<a href="#/${p.id}" title="${p.label}" aria-label="${p.label}" ${p.id === state.page ? 'aria-current="page"' : ""}>${icon(p.icon)}<span class="label">${p.label}</span></a>`).join("")
+    + `<button type="button" class="nav-lock" data-action="lock" title="Verrouiller" aria-label="Verrouiller Patrimoine">${icon("lock")}<span class="label">Verrouiller</span></button>`;
   const m = state.meta;
   const last = relTime(m?.last_import);
   const bank = m?.bank;
@@ -184,6 +191,7 @@ function renderNav() {
 async function loadMeta() { state.meta = await api("/api/meta"); renderNav(); }
 
 async function route() {
+  if (!Verrou.isUnlocked()) return;
   const [path, query] = location.hash.replace(/^#\/?/, "").split("?");
   const [page] = path.split("/");
   state.page = PAGES.some((p) => p.id === page) ? page : "apercu";
@@ -977,7 +985,7 @@ function showChecks(title, messages, canContinue) {
   $("[data-go]", dlg)?.addEventListener("click", () => { dlg.close(); openBankAdd(); });
   renderPage(false);
 }
-function openBankAdd(link = null) {
+function openBankAdd(link = null, paste = null) {
   const dlg = openModal({
     title: link ? `Reconnecter ${link.bank}` : "Ajouter une banque",
     wide: true,
@@ -1041,6 +1049,9 @@ function openBankAdd(link = null) {
   });
   // adresse de retour en https (ou ailleurs) : la banque s'ouvre dans un nouvel onglet, on colle l'adresse de retour ici
   const showPasteStep = (bankName, url) => {
+    // quitter l'onglet pour la banque verrouille Patrimoine : après déverrouillage, cette étape revient d'elle-même
+    Verrou.setResume(async () => { state.bank = await api("/api/banques"); openBankAdd(link, { bank: bankName, url }); });
+    dlg.addEventListener("close", () => { if (Verrou.isUnlocked()) Verrou.setResume(null); });
     $(".modal-body", dlg).innerHTML = `
       <ol class="steps">
         <li><a class="btn primary" href="${esc(url)}" target="_blank" rel="noopener">${icon("link", 16)} Ouvrir ${esc(bankName)}</a> : la page de ta banque s'ouvre dans un nouvel onglet. Donne ton accord (identifiant, puis validation dans l'application de la banque).</li>
@@ -1064,7 +1075,8 @@ function openBankAdd(link = null) {
       dlg.close(); await openBankMap(r.link_id);
     } catch (err) { fail(err); }
   });
-  load();
+  if (paste) showPasteStep(paste.bank, paste.url);
+  else load();
 }
 async function openBankMap(linkId) {
   state.bank = await api("/api/banques");
@@ -1094,12 +1106,14 @@ async function openBankMap(linkId) {
 
 // ====================================================================== page : réglages
 async function renderSettings() {
-  const [settings, rules] = await Promise.all([api("/api/settings"), api("/api/rules")]);
+  const [settings, rules, lock, passkeys] = await Promise.all([api("/api/settings"), api("/api/rules"), api("/api/verrou"), api("/api/verrou/biometrie")]);
+  Verrou.setStatus(lock);
   const m = state.meta;
   const expenseCats = m.categories.filter((c) => c.kind === "depense");
   const target = settings.allocation_cible || {};
   main().innerHTML = `
   <header class="page-head"><div><div class="kicker">Personnalisation</div><h1>Réglages</h1></div></header>
+  ${securityCard(lock, passkeys)}
   <section class="grid cols-2">
     <form class="card" data-form="profile">
       <div class="card-head"><h2>Profil et objectifs</h2></div>
@@ -1139,7 +1153,7 @@ async function renderSettings() {
     <div class="card-head"><h2>Données</h2></div>
     <div class="note">${icon("lock")}<span>Tout est enregistré dans <code>${esc(m.data_dir)}</code>, sur cet ordinateur. L'application n'écoute que sur l'ordinateur lui-même (127.0.0.1) et n'envoie rien sur internet. Pense à faire une sauvegarde de temps en temps.</span></div>
     <div class="actions">
-      <a class="btn" href="/api/export">${icon("download")} Exporter une sauvegarde</a>
+      <button class="btn" data-action="export">${icon("download")} Exporter une sauvegarde</button>
       <label class="btn">${icon("upload")} Restaurer une sauvegarde<input type="file" accept=".json,application/json" data-change="restore" hidden></label>
       <button class="btn" data-action="demo">${icon("sparkle")} Charger les données de démo</button>
       <button class="btn danger" data-action="wipe">${icon("trash")} Tout effacer</button>
@@ -1147,6 +1161,113 @@ async function renderSettings() {
   </section>`;
   updateSums();
 }
+// ---------------------------------------------------------------- verrouillage (code PIN, biométrie)
+function securityCard(lock, passkeys) {
+  const idle = [1, 2, 5, 10, 15, 30].map((m) => [m, `${m} minute${m > 1 ? "s" : ""} sans activité`]);
+  const background = [[0, "Verrouiller aussitôt"], [60, "Verrouiller après 1 minute"], [300, "Verrouiller après 5 minutes"]];
+  const onLocalhost = location.hostname === "localhost";
+  return `<section class="card" id="securite">
+    <div class="card-head"><h2>Verrouillage</h2><span class="badge good">${icon("lock", 12)} Code PIN actif</span></div>
+    <div class="form-grid">
+      <label class="field"><span>Verrouiller après</span><select class="input" data-change="lock-idle">${selectOptions(idle, lock.idle_minutes)}</select></label>
+      <label class="field"><span>Quand tu quittes l'onglet</span><select class="input" data-change="lock-bg">${selectOptions(background, lock.background_seconds)}</select></label>
+      ${passkeys.length ? `<label class="field"><span>Déverrouiller d'abord avec</span><select class="input" data-change="lock-pref">${selectOptions([["pin", "Le code PIN"], ["biometrie", "La biométrie"]], lock.preferred)}</select></label>` : ""}
+    </div>
+    ${passkeys.length ? `<div class="list">${passkeys.map((k) => `<div class="list-row"><div class="avatar">${icon("lock", 16)}</div>
+      <div class="grow"><div class="name">${esc(k.name)}</div><div class="meta">${k.last_used_at ? `Dernière utilisation ${esc(relTime(k.last_used_at))}` : "Pas encore utilisée"}</div></div>
+      <button class="btn ghost icon-only" data-action="bio-remove" data-id="${Number(k.id)}" aria-label="Retirer ${esc(k.name)}">${icon("trash", 16)}</button></div>`).join("")}</div>`
+      : '<p class="muted" style="margin:0">Biométrie non activée : seul le code PIN déverrouille Patrimoine.</p>'}
+    <div class="actions">
+      <button class="btn" data-action="pin-change">${icon("edit", 16)} Modifier le code PIN</button>
+      ${onLocalhost ? `<button class="btn" data-action="bio-add">${icon("plus", 16)} ${passkeys.length ? "Ajouter un appareil" : "Activer la biométrie"}</button>` : ""}
+      <button class="btn" data-action="recovery-new">${icon("repeat", 16)} Nouveau code de secours</button>
+      <button class="btn" data-action="lock">${icon("lock", 16)} Verrouiller maintenant</button>
+    </div>
+    <div class="hint">Le code PIN n'est jamais enregistré, seulement son empreinte (argon2id). 5 erreurs : blocage temporaire, de plus en plus long ; 10 erreurs : code de secours obligatoire. La biométrie passe par les clés d'accès de l'appareil (empreinte, visage, téléphone) : Patrimoine ne reçoit aucune donnée biométrique.${onLocalhost ? "" : " Elle fonctionne seulement à l'adresse http://localhost:8502."}</div>
+  </section>`;
+}
+function pinModal({ title, steps, onDone }) {
+  // pavé dans une fenêtre : une étape par code (actuel, nouveau, confirmation…)
+  const dlg = openModal({ title, body: '<p class="muted" data-step style="margin:0;text-align:center"></p><div data-pad></div>' });
+  const stepText = $("[data-step]", dlg);
+  let values = [];
+  const show = () => { stepText.textContent = steps[values.length].text; };
+  const p = Verrou.pad($("[data-pad]", dlg), {
+    onComplete: async (pin) => {
+      const step = steps[values.length];
+      const problem = step.check ? step.check(pin, values) : null;
+      if (problem) { if (step.restart !== undefined) { values = values.slice(0, step.restart); show(); } return { error: problem }; }
+      values.push(pin);
+      if (values.length < steps.length) { p.clear(); p.message(""); show(); return null; }
+      try { await onDone(values, dlg); return null; }
+      catch (err) { values = []; show(); return { error: err.message }; }
+    },
+  });
+  show();
+  return dlg;
+}
+function openPinChange() {
+  pinModal({
+    title: "Modifier le code PIN",
+    steps: [
+      { text: "Tape ton code actuel." },
+      { text: "Choisis le nouveau code (6 chiffres).", check: (pin) => Verrou.pinProblem(pin) },
+      { text: "Confirme le nouveau code.", restart: 1, check: (pin, v) => (pin === v[1] ? null : "Les deux codes ne correspondent pas. Recommence.") },
+    ],
+    onDone: async ([current, next, confirmation], dlg) => {
+      const r = await api("/api/verrou/changer", { method: "POST", body: { current, new: next, confirmation } });
+      Verrou.setStatus(r.status);
+      dlg.close();
+      toast("Code PIN modifié");
+      renderPage(false);
+    },
+  });
+}
+function openRecoveryNew() {
+  pinModal({
+    title: "Nouveau code de secours",
+    steps: [{ text: "Tape ton code PIN. L'ancien code de secours ne fonctionnera plus." }],
+    onDone: async ([pin], dlg) => {
+      const r = await api("/api/verrou/secours/nouveau", { method: "POST", body: { pin } });
+      $(".modal-body", dlg).innerHTML = `${Verrou.recoveryHTML(r.recovery_code)}<div class="actions"><button type="button" class="btn primary" data-done disabled>Terminé</button></div>`;
+      const box = $('[data-v="noted"]', dlg), done = $("[data-done]", dlg);
+      box.addEventListener("change", () => { done.disabled = !box.checked; });
+      done.addEventListener("click", () => dlg.close());
+    },
+  });
+}
+async function exportBackup(el) {
+  el.disabled = true;
+  try {
+    const res = await fetch("/api/export", { headers: Verrou.authHeader(), cache: "no-store" });
+    if (res.status === 401) { Verrou.expired(); return; }
+    if (!res.ok) throw new Error(`Erreur ${res.status}`);
+    const blob = await res.blob();
+    const name = (res.headers.get("content-disposition") || "").match(/filename="([^"]+)"/)?.[1] || "patrimoine-sauvegarde.json";
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = name;
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+    toast("Sauvegarde téléchargée. Elle contient toutes tes données en clair : range-la en lieu sûr.");
+  } finally { el.disabled = false; }
+}
+function clearApp() {
+  // verrouillage : plus rien de personnel à l'écran ni en mémoire de la page
+  for (const d of $$("#modal-root dialog")) { try { d.close(); } catch { /* déjà fermée */ } d.remove(); }
+  tip.hide();
+  $("#toast").className = "toast";
+  main().innerHTML = "";
+  $("#nav").innerHTML = "";
+  $("#sync-card").innerHTML = "";
+  chartConfigs.clear();
+  resizeObs.disconnect();
+  Object.assign(state, { meta: null, bank: null, accounts: null, holdings: null, goals: null, txIndex: new Map() });
+}
+
 function updateSums() {
   const a = $$('[data-form="allocation"] input').reduce((s, i) => s + (toNumber(i.value) || 0), 0);
   const as = $("#alloc-sum");
@@ -1525,6 +1646,27 @@ const ACTIONS = {
       await api(`/api/banques/liens/${l.id}`, { method: "DELETE" }); toast("Connexion retirée"); refresh();
     }
   },
+  lock: () => Verrou.lock("manuel"),
+  export: (el) => exportBackup(el),
+  "pin-change": () => openPinChange(),
+  "recovery-new": () => openRecoveryNew(),
+  "bio-add": async (el) => {
+    el.disabled = true;
+    try {
+      await Verrou.enroll();
+      if (state.page === "reglages") Verrou.setStatus(await api("/api/verrou/reglages", { method: "PUT", body: { preferred: "biometrie" } }));
+      toast("Biométrie activée : elle te sera proposée au déverrouillage");
+      renderPage(false);
+    } finally { el.disabled = false; }
+  },
+  "bio-remove": async (el) => {
+    if (await confirmBox("Retirer cet appareil ? Il ne pourra plus déverrouiller Patrimoine (le code PIN, lui, reste valable).", { ok: "Retirer", danger: true })) {
+      const r = await api(`/api/verrou/biometrie/${Number(el.dataset.id)}`, { method: "DELETE" });
+      Verrou.setStatus(r.status);
+      toast("Appareil retiré");
+      renderPage(false);
+    }
+  },
   "new-goal": () => openGoal(),
   "edit-goal": (el) => openGoal(el.dataset.id),
   "delete-goal": async (el) => {
@@ -1547,8 +1689,12 @@ const ACTIONS = {
     toast("Toutes les données ont été effacées"); state.month = null; location.hash = "#/apercu"; await refresh();
   },
 };
+const lockSetting = async (body, text) => { Verrou.setStatus(await api("/api/verrou/reglages", { method: "PUT", body })); toast(text); };
 const CHANGES = {
   month: (el) => { state.month = el.value; renderPage(false); },
+  "lock-idle": (el) => lockSetting({ idle_minutes: Number(el.value) }, "Délai de verrouillage enregistré"),
+  "lock-bg": (el) => lockSetting({ background_seconds: Number(el.value) }, "Réglage enregistré"),
+  "lock-pref": (el) => lockSetting({ preferred: el.value }, el.value === "biometrie" ? "La biométrie sera proposée en premier" : "Le code PIN sera proposé en premier"),
   "tx-filter": (el) => { state.tx[el.dataset.key] = el.value; state.tx.limit = 25; loadTxTable(); },
   "tx-all": (el) => { state.tx.allMonths = el.checked; state.tx.limit = 25; loadTxTable(); },
   restore: async (el) => {
@@ -1613,6 +1759,14 @@ window.addEventListener("hashchange", route);
 
 // ====================================================================== démarrage
 (async function boot() {
-  try { await loadMeta(); } catch (err) { main().innerHTML = `<div class="card"><div class="note error">${icon("alert")}<span>Impossible de joindre l'application : ${esc(err.message)}</span></div></div>`; return; }
-  await route();
+  await Verrou.start({
+    onUnlock: async () => {
+      try { await loadMeta(); } catch (err) {
+        if (!err.silent) main().innerHTML = `<div class="card"><div class="note error">${icon("alert")}<span>Impossible de joindre l'application : ${esc(err.message)}</span></div></div>`;
+        return;
+      }
+      await route();
+    },
+    onLock: clearApp,
+  });
 })();

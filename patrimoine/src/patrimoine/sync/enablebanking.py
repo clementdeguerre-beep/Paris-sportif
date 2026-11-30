@@ -39,8 +39,20 @@ from patrimoine import config, store
 from patrimoine.importers.csvbank import Row
 from patrimoine.textutil import clean_spaces, normalize
 
-# PATRIMOINE_EB_API : autre adresse d'API (essais contre une fausse API locale)
-API = os.environ.get("PATRIMOINE_EB_API") or "https://api.enablebanking.com"
+DEFAULT_API = "https://api.enablebanking.com"
+
+
+def api_base() -> str:
+    """PATRIMOINE_EB_API : autre adresse d'API pour les essais contre une fausse API locale. Seules une adresse
+    https ou une adresse locale sont acceptées : les données bancaires ne circulent jamais en clair sur le réseau."""
+    url = os.environ.get("PATRIMOINE_EB_API") or DEFAULT_API
+    parsed = urlparse(url)
+    if parsed.scheme == "https" or (parsed.scheme == "http" and parsed.hostname in ("localhost", "127.0.0.1")):
+        return url
+    return DEFAULT_API
+
+
+API = api_base()
 CONTROL_PANEL = "https://enablebanking.com/cp/applications"
 # pages à indiquer dans le formulaire d'une application « Production » (usage personnel)
 PRIVACY_URL = ("https://github.com/clementdeguerre-beep/Paris-sportif/blob/claude/magical-cray-hh3qpu/"
@@ -247,6 +259,8 @@ def start(con: sqlite3.Connection, client: Client, name: str, country: str, *, l
     res = client.start_auth(name, country, redirect_url(con), state, valid_until)
     if not res.get("url"):
         raise BankError("Enable Banking n'a pas donné d'adresse de connexion.")
+    if not str(res["url"]).startswith("https://"):     # l'interface ouvre cette adresse : jamais autre chose que https
+        raise BankError("Enable Banking a renvoyé une adresse de connexion inattendue (pas en https) : connexion annulée.")
     if link_id:
         con.execute("UPDATE bank_links SET state = ?, status = 'reconnexion', last_error = NULL WHERE id = ?",
                     (state, link_id))

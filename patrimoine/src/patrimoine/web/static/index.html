@@ -7,8 +7,8 @@
   <link rel="icon" href="/static/icone.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/static/app.css?v=__VERSION__">
 </head>
-<body>
-  <div class="app">
+<body class="verrouille">
+  <div class="app" inert>
     <nav class="sidebar" aria-label="Navigation principale">
       <a class="brand" href="#/apercu" aria-label="Patrimoine, vue d'ensemble">
         <span class="brand-mark" aria-hidden="true">
@@ -25,6 +25,8 @@
   <div id="modal-root"></div>
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
   <div id="tooltip" class="tooltip" hidden></div>
+  <div id="verrou" class="verrou"><div class="verrou-box"><div class="loading">Chargement…</div></div></div>
+  <script src="/static/verrou.js?v=__VERSION__"></script>
   <script src="/static/app.js?v=__VERSION__"></script>
 </body>
 </html>

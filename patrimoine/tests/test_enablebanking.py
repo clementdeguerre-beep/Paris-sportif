@@ -9,7 +9,7 @@ import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 
-from conftest import TODAY, fixture_bytes
+from conftest import TODAY, fixture_bytes, unlock
 from patrimoine import store
 from patrimoine.importers import csvbank
 from patrimoine.sync import enablebanking as eb
@@ -199,6 +199,7 @@ def test_api_endpoints(monkeypatch, keypair, fake, home):
     monkeypatch.setattr(eb, "client_for",
                         lambda con, http=None: original(con, http=httpx.Client(transport=httpx.MockTransport(fake))))
     with TestClient(app, base_url="http://localhost:8502") as c:
+        unlock(c)
         assert c.get("/api/banques").json()["configured"] is False
         r = c.post("/api/banques/config", json={"app_id": APP, "private_key": keypair[0]}).json()
         assert r["ok"] and r["application"]["name"] == "Patrimoine perso"
@@ -239,6 +240,7 @@ def test_wipe_and_demo_clear_keep_bank_config(monkeypatch, keypair, fake, home):
     monkeypatch.setattr(eb, "client_for",
                         lambda con, http=None: original(con, http=httpx.Client(transport=httpx.MockTransport(fake))))
     with TestClient(app, base_url="http://localhost:8502") as c:
+        unlock(c)
         c.put("/api/settings", json={"prenom": "Alex"})
         assert c.post("/api/banques/config", json={"app_id": APP, "private_key": keypair[0]}).json()["ok"]
         c.post("/api/demo", json={})
