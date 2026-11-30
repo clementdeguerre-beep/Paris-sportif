@@ -15,6 +15,7 @@ from patrimoine.importers import csvbank
 from patrimoine.sync import enablebanking as eb
 
 IBAN = "FR7620041000011234567890123"
+APP = "11111111-2222-4333-8444-555555555555"
 
 
 @pytest.fixture(scope="module")
@@ -93,20 +94,20 @@ def fake():
 
 @pytest.fixture
 def client(keypair, fake):
-    return eb.Client("app-123", keypair[0], http=httpx.Client(transport=httpx.MockTransport(fake)))
+    return eb.Client(APP, keypair[0], http=httpx.Client(transport=httpx.MockTransport(fake)))
 
 
 def test_jwt_claims(client, keypair):
     token = client.token()
-    assert jwt.get_unverified_header(token)["kid"] == "app-123"
+    assert jwt.get_unverified_header(token)["kid"] == APP
     claims = jwt.decode(token, keypair[1], algorithms=["RS256"], audience="api.enablebanking.com")
     assert claims["iss"] == "enablebanking.com" and claims["exp"] - claims["iat"] == 3600
 
 
 def test_credentials_are_private(con, keypair):
     with pytest.raises(eb.BankError, match="clé privée"):
-        eb.save_credentials(con, "app-123", "pas une clé", "")
-    eb.save_credentials(con, "app-123", keypair[0], "")
+        eb.save_credentials(con, APP, "pas une clé", "")
+    eb.save_credentials(con, APP, keypair[0], "")
     assert eb.configured(con)
     assert stat.S_IMODE(eb.key_path().stat().st_mode) == 0o600
     assert eb.redirect_url(con).startswith("http://localhost:8502/")
@@ -199,7 +200,7 @@ def test_api_endpoints(monkeypatch, keypair, fake, home):
                         lambda con, http=None: original(con, http=httpx.Client(transport=httpx.MockTransport(fake))))
     with TestClient(app) as c:
         assert c.get("/api/banques").json()["configured"] is False
-        r = c.post("/api/banques/config", json={"app_id": "app-123", "private_key": keypair[0]}).json()
+        r = c.post("/api/banques/config", json={"app_id": APP, "private_key": keypair[0]}).json()
         assert r["ok"] and r["application"]["name"] == "Patrimoine perso"
         banks = c.get("/api/banques/aspsps", params={"country": "fr"}).json()
         assert [b["name"] for b in banks] == ["Banque Pro", "La Banque Postale", "Revolut"]
@@ -239,7 +240,7 @@ def test_wipe_and_demo_clear_keep_bank_config(monkeypatch, keypair, fake, home):
                         lambda con, http=None: original(con, http=httpx.Client(transport=httpx.MockTransport(fake))))
     with TestClient(app) as c:
         c.put("/api/settings", json={"prenom": "Alex"})
-        assert c.post("/api/banques/config", json={"app_id": "app-123", "private_key": keypair[0]}).json()["ok"]
+        assert c.post("/api/banques/config", json={"app_id": APP, "private_key": keypair[0]}).json()["ok"]
         c.post("/api/demo")
         meta = c.get("/api/meta").json()
         assert meta["origin"] == {"demo": True, "real": False} and meta["bank"]["configured"] is True
@@ -257,7 +258,7 @@ def test_wipe_and_demo_clear_keep_bank_config(monkeypatch, keypair, fake, home):
 
 
 def test_https_redirect_declared_is_adopted(con, keypair):
-    eb.save_credentials(con, "app-123", keypair[0], "")
+    eb.save_credentials(con, APP, keypair[0], "")
     assert eb.overview(con)["auto_return"] is True
     adopted = eb.adopt_redirect(con, {"redirect_urls": ["https://localhost:8502/api/banques/retour"]})
     assert adopted == "https://localhost:8502/api/banques/retour"
@@ -273,3 +274,10 @@ def test_unknown_application_is_explained(keypair):
     c = eb.Client("mauvais-id", keypair[0], http=httpx.Client(transport=httpx.MockTransport(handler)))
     with pytest.raises(eb.BankError, match="ne connaît pas l'application « mauvais-id »"):
         c.aspsps("FR")
+
+
+
+def test_app_id_must_look_like_an_application(con, keypair):
+    with pytest.raises(eb.BankError, match="clemenccy6.*n'est pas un identifiant"):
+        eb.save_credentials(con, "clemenccy6", keypair[0], "")
+    assert not eb.configured(con)

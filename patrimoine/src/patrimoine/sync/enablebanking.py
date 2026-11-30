@@ -23,6 +23,7 @@ renvoyée à l'interface.
 from __future__ import annotations
 
 import os
+import re
 import secrets
 import sqlite3
 import time
@@ -50,6 +51,9 @@ FIRST_SYNC_DAYS = 365                    # la banque renvoie ce qu'elle a (souve
 # solde préféré : comptabilisé du moment, puis comptabilisé de clôture, puis disponible…
 BALANCE_ORDER = ["ITBD", "CLBD", "ITAV", "XPCD", "CLAV", "OPBD", "OTHR", "INFO", "PRCD"]
 ACCOUNT_KIND = {"SVGS": "epargne", "CACC": "courant", "CARD": "courant", "TRAN": "courant", "LOAN": "credit"}
+
+
+APP_ID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 
 
 class BankError(Exception):
@@ -170,6 +174,11 @@ def save_credentials(con: sqlite3.Connection, app_id: str, private_key: str | No
     app_id = app_id.strip()
     if not app_id:
         raise BankError("Indique l'identifiant de l'application (Application ID).")
+    if not APP_ID_RE.match(app_id):
+        raise BankError(f"« {app_id} » n'est pas un identifiant d'application Enable Banking. Il ressemble à "
+                        "7e670dee-b8f0-4bc8-bf1f-5a5d5d32cd1f (lettres et chiffres séparés par des tirets) : c'est "
+                        "celui affiché entre parenthèses après le nom de l'application dans le panneau, et le nom "
+                        "du fichier .pem. Ton navigateur a peut-être rempli la case tout seul.")
     redirect_url = redirect_url.strip() or default_redirect()
     if not redirect_url.startswith(("http://", "https://")):
         raise BankError("L'adresse de retour doit commencer par http:// ou https://.")

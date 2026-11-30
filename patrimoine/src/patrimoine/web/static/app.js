@@ -932,7 +932,7 @@ function openBankSetup() {
         <li>Reviens ici et dépose le fichier .pem : l'identifiant se remplit tout seul.</li>
       </ol>
       <div class="form-grid">
-        <label class="field"><span>Identifiant de l'application (Application ID)</span><input class="input" name="app_id" value="${esc(b.app_id)}" required autocomplete="off"></label>
+        <label class="field"><span>Application ID (entre parenthèses dans le panneau)</span><input class="input" name="app_id" value="${esc(b.app_id)}" required autocomplete="off" spellcheck="false" data-lpignore="true" data-form-type="other" placeholder="ex. 7e670dee-b8f0-4bc8-bf1f-…"><small>Se remplit tout seul avec le fichier .pem</small></label>
         <label class="field"><span>Clé privée (.pem)</span><input class="input" type="file" name="pem" accept=".pem,.key,text/plain"><small>${b.configured ? "Déjà enregistrée : laisse vide pour la garder" : "Le fichier téléchargé à l'étape 4"}</small></label>
         <label class="field"><span>Adresse de retour</span><input class="input" name="redirect_url" value="${esc(b.redirect_url)}"><small>Identique à celle déclarée chez Enable Banking</small></label>
       </div>
@@ -956,7 +956,7 @@ function openBankSetup() {
   pem.addEventListener("change", () => {
     // le panneau nomme le fichier d'après l'identifiant de l'application
     const m = pem.files[0]?.name.match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i);
-    if (m && !appId.value.trim()) appId.value = m[0];
+    if (m) appId.value = m[0];          // le nom du fichier fait foi : il vient de la même application
   });
   $("[data-forget]", dlg)?.addEventListener("click", async () => {
     dlg.close();
