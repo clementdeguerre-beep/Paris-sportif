@@ -965,7 +965,7 @@ function openBankSetup() {
     }
   });
 }
-const COUNTRIES = [["FR", "France"], ["LT", "Lituanie (Revolut)"], ["BE", "Belgique"], ["DE", "Allemagne"], ["ES", "Espagne"], ["IT", "Italie"], ["LU", "Luxembourg"], ["NL", "Pays-Bas"], ["PT", "Portugal"], ["IE", "Irlande"]];
+const COUNTRIES = [["FR", "France"], ["*", "Tous les pays"], ["LT", "Lituanie (Revolut)"], ["BE", "Belgique"], ["DE", "Allemagne"], ["ES", "Espagne"], ["IT", "Italie"], ["LU", "Luxembourg"], ["NL", "Pays-Bas"], ["PT", "Portugal"], ["IE", "Irlande"]];
 function showChecks(title, messages, canContinue) {
   const dlg = openModal({
     title,
@@ -986,6 +986,7 @@ function openBankAdd(link = null) {
         <select class="input" name="country" aria-label="Pays de la banque">${selectOptions(COUNTRIES, link?.country || "FR")}</select>
         <label class="search"><span class="sr-only">Chercher une banque</span>${icon("search", 16)}<input class="input" name="q" value="${esc(link?.bank || "")}" placeholder="La Banque Postale, Crédit Agricole, Revolut…" autocomplete="off"></label>
       </div>
+      <div class="hint" id="bank-count"></div>
       <div class="bank-list" id="bank-list"><div class="loading">Chargement des banques…</div></div>
       <div class="note">${icon("info")}<span>Tu vas passer sur le site de ta banque pour donner ton accord (lecture seule), puis revenir ici. Crédit Agricole : choisis ta caisse régionale, la validation se fait dans l'application Ma Banque. Si Revolut n'apparaît pas en France, essaie Lituanie.</span></div>
       <details><summary class="muted" style="cursor:pointer">La banque t'a renvoyé vers une page qui ne s'affiche pas ?</summary>
@@ -995,15 +996,31 @@ function openBankAdd(link = null) {
   const listBox = $("#bank-list", dlg), country = $('[name="country"]', dlg), q = $('[name="q"]', dlg);
   let banks = [];
   const norm = (x) => x.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+  const countryName = () => COUNTRIES.find(([c]) => c === country.value)?.[1] || country.value;
   const draw = () => {
     const needle = norm(q.value.trim());
-    const shown = banks.filter((b) => !needle || norm(b.name).includes(needle)).slice(0, 60);
-    listBox.innerHTML = shown.length ? shown.map((b) => `<button type="button" class="bank-item" data-name="${esc(b.name)}" data-country="${esc(b.country)}" data-validity="${b.max_validity || ""}">${icon("bank", 16)}<span>${esc(b.name)}</span>${b.beta ? '<span class="badge">bêta</span>' : ""}</button>`).join("")
-      : '<p class="muted">Aucune banque ne correspond.</p>';
+    const all = country.value === "*";
+    const shown = banks.filter((b) => !needle || norm(b.name).includes(needle)).slice(0, 80);
+    $("#bank-count", dlg).textContent = `${NF0.format(banks.length)} banque${banks.length > 1 ? "s" : ""} disponible${banks.length > 1 ? "s" : ""} (${countryName()})`;
+    listBox.innerHTML = shown.length ? shown.map((b) => `<button type="button" class="bank-item" data-name="${esc(b.name)}" data-country="${esc(b.country)}" data-validity="${b.max_validity || ""}">${icon("bank", 16)}<span>${esc(b.name)}${all ? ` <span class="muted">· ${esc(b.country)}</span>` : ""}</span>${b.beta ? '<span class="badge">bêta</span>' : ""}${b.personal ? "" : '<span class="badge">pro</span>'}</button>`).join("")
+      : `<div><p class="muted" style="margin:0 0 10px">Aucune banque ne correspond${q.value.trim() ? ` à « ${esc(q.value.trim())} »` : ""} (${esc(countryName())}).</p>${all ? "" : '<button type="button" class="btn small" data-all>Chercher dans tous les pays</button>'}</div>`;
+    $("[data-all]", listBox)?.addEventListener("click", () => { country.value = "*"; load(); });
   };
   const load = async () => {
     listBox.innerHTML = '<div class="loading">Chargement des banques…</div>';
-    try { banks = (await api(`/api/banques/aspsps?country=${country.value}`)).filter((b) => b.personal); draw(); }
+    $("#bank-count", dlg).textContent = "";
+    try {
+      if (country.value === "*") {
+        banks = [];
+        for (const [c] of COUNTRIES.filter(([c]) => c !== "*")) {
+          try { banks = banks.concat(await api(`/api/banques/aspsps?country=${c}`)); } catch { /* pays indisponible */ }
+        }
+        banks.sort((a, b) => a.name.localeCompare(b.name, "fr") || a.country.localeCompare(b.country));
+      } else {
+        banks = await api(`/api/banques/aspsps?country=${country.value}`);
+      }
+      draw();
+    }
     catch (err) {
       listBox.innerHTML = `<div class="note error">${icon("alert")}<span>${esc(err.message)}</span></div>
         <div><button type="button" class="btn small" data-review>${icon("sliders", 15)} Revoir la configuration</button></div>`;

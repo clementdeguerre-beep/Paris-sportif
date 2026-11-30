@@ -550,10 +550,13 @@ def bank_list(country: str = "FR", con=Depends(get_con)) -> list[dict]:
             items = eb.client_for(con).aspsps(country)
         except eb.BankError as exc:
             raise _bank(exc) from exc
+        def personal(a: dict) -> bool:          # « personal » / « PERSONAL » ; absent = on suppose que oui
+            types = [str(t).lower() for t in (a.get("psu_types") or [])]
+            return not types or "personal" in types
         _aspsp_cache[country] = sorted(
-            ({"name": a.get("name"), "country": a.get("country", country), "logo": a.get("logo"),
+            ({"name": a.get("name"), "country": a.get("country") or country, "logo": a.get("logo"),
               "beta": a.get("beta", False), "max_validity": a.get("maximum_consent_validity"),
-              "personal": "personal" in (a.get("psu_types") or ["personal"])} for a in items if a.get("name")),
+              "personal": personal(a)} for a in items if a.get("name")),
             key=lambda a: a["name"].lower())
     return _aspsp_cache[country]
 

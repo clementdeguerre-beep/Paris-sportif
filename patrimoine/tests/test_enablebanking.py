@@ -62,7 +62,8 @@ class FakeBank:
             return httpx.Response(200, json={"aspsps": [
                 {"name": "La Banque Postale", "country": "FR", "psu_types": ["personal", "business"],
                  "maximum_consent_validity": 15552000},
-                {"name": "Revolut", "country": "FR", "psu_types": ["personal"]}]})
+                {"name": "Revolut", "country": "FR", "psu_types": ["personal"]},
+                {"name": "Banque Pro", "country": "FR", "psu_types": ["BUSINESS"]}]})
         if path == "/auth":
             return httpx.Response(200, json={"url": "https://banque.example/autoriser?id=42", "authorization_id": "a1"})
         if path == "/sessions" and request.method == "POST":
@@ -201,7 +202,8 @@ def test_api_endpoints(monkeypatch, keypair, fake, home):
         r = c.post("/api/banques/config", json={"app_id": "app-123", "private_key": keypair[0]}).json()
         assert r["ok"] and r["application"]["name"] == "Patrimoine perso"
         banks = c.get("/api/banques/aspsps", params={"country": "fr"}).json()
-        assert [b["name"] for b in banks] == ["La Banque Postale", "Revolut"]
+        assert [b["name"] for b in banks] == ["Banque Pro", "La Banque Postale", "Revolut"]
+        assert [b["personal"] for b in banks] == [False, True, True]       # types en majuscules acceptés
         url = c.post("/api/banques/connexion", json={"name": "Revolut", "country": "FR"}).json()["url"]
         assert url.startswith("https://banque.example/")
         bad = c.get("/api/banques/retour", params={"code": "x", "state": "inconnu"}, follow_redirects=False)
