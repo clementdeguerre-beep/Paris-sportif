@@ -15,9 +15,11 @@ from starlette.responses import JSONResponse
 
 from patrimoine import verrou
 
-CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
-       "font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; "
-       "frame-ancestors 'none'")
+# styles : feuille de l'application seulement ; les attributs style="…" (positions des graphiques) restent permis,
+# mais aucune balise <style> injectée ne serait appliquée
+CSP = ("default-src 'self'; script-src 'self'; style-src 'self'; style-src-elem 'self'; style-src-attr 'unsafe-inline'; "
+       "img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; "
+       "form-action 'self'; frame-ancestors 'none'; frame-src 'none'; worker-src 'none'; manifest-src 'self'")
 SECURITY_HEADERS = {
     "Content-Security-Policy": CSP,
     "X-Content-Type-Options": "nosniff",
@@ -25,6 +27,9 @@ SECURITY_HEADERS = {
     "Referrer-Policy": "no-referrer",
     "Cross-Origin-Opener-Policy": "same-origin",
     "Cross-Origin-Resource-Policy": "same-origin",
+    "Cross-Origin-Embedder-Policy": "require-corp",
+    "Origin-Agent-Cluster": "?1",
+    "X-Permitted-Cross-Domain-Policies": "none",
     "Permissions-Policy": ("camera=(), microphone=(), geolocation=(), payment=(), usb=(), "
                            "publickey-credentials-get=(self), publickey-credentials-create=(self)"),
 }
@@ -42,8 +47,9 @@ PUBLIC = {
     ("GET", "/api/banques/retour"),                   # retour de la banque : jeton « state » à usage unique
 }
 # après le code de secours, la session sert seulement à choisir le nouveau PIN
-MUST_CHANGE_ALLOWED = {"/api/verrou", "/api/verrou/changer", "/api/verrou/secours/nouveau", "/api/verrou/actif",
+MUST_CHANGE_ALLOWED = {"/api/verrou", "/api/verrou/changer", "/api/verrou/actif", "/api/verrou/session",
                        "/api/verrou/verrouiller"}
+NO_TOUCH = {"/api/verrou/session"}       # vérification périodique : ne prolonge pas la session
 PUBLIC_BODY = 64 * 1024
 BODY_LIMITS = {"/api/import/preview": 25 * 1024 * 1024, "/api/import/commit": 25 * 1024 * 1024,
                "/api/restore": 64 * 1024 * 1024}
@@ -58,7 +64,9 @@ def bearer(headers: Headers) -> str | None:
 def cross_site(headers: Headers) -> bool:
     host = headers.get("host", "")
     origin = headers.get("origin")
-    return (headers.get("sec-fetch-site") == "cross-site"
+    # l'application n'envoie que des requêtes « same-origin » : un autre site, ou un autre port de localhost
+    # (« same-site »), est refusé même sans en-tête Origin
+    return (headers.get("sec-fetch-site") in ("cross-site", "same-site")
             or bool(origin and origin not in (f"http://{host}", f"https://{host}")))
 
 
@@ -91,7 +99,7 @@ class Guard:
         public = (method, path) in PUBLIC
         if is_api and not public:
             token = bearer(headers)
-            session = verrou.session_for(token)
+            session = verrou.session_for(token, touch=path not in NO_TOUCH)
             if session is None:
                 return await refuse(401, "Patrimoine est verrouillé : déverrouille-le pour continuer.", locked=True)
             if session.must_change and path not in MUST_CHANGE_ALLOWED:

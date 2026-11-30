@@ -13,6 +13,23 @@ DEST="${DEST:-$HOME/Patrimoine}"
 
 command -v apt-get >/dev/null || { echo "Ce script demande Debian ou Ubuntu (apt)."; exit 1; }
 
+# Dépendances vérifiées par empreinte (requirements.lock) : une bibliothèque modifiée ou piégée est refusée.
+# Si l'ordinateur n'a pas de paquet précompilé pour une version figée, installation classique en dernier recours ;
+# jamais quand une empreinte ne correspond pas (signe d'un téléchargement altéré).
+install_deps() {
+  local out
+  if out=$(.venv/bin/pip install -q --require-hashes -r requirements.lock 2>&1); then
+    .venv/bin/pip install -q --no-deps -e . && return 0
+  fi
+  if grep -q "DO NOT MATCH THE HASHES" <<<"$out"; then
+    echo "ALERTE : une dépendance téléchargée ne correspond pas à son empreinte. Rien n'a été installé." >&2
+    return 1
+  fi
+  echo "Installation vérifiée impossible sur cet ordinateur ; installation classique." >&2
+  .venv/bin/pip install -q -e .
+}
+
+
 echo "== 1/4 Paquets système"
 sudo apt-get update -qq
 sudo apt-get install -y -qq git python3-venv curl
@@ -30,7 +47,7 @@ cd "$DEST/patrimoine"
 echo "== 3/4 Environnement Python (une à deux minutes)"
 python3 -m venv .venv
 .venv/bin/pip install -q --upgrade pip
-.venv/bin/pip install -q -e .
+install_deps || exit 1
 
 echo "== 4/4 Icône Patrimoine dans le lanceur"
 chmod +x scripts/lancer.sh

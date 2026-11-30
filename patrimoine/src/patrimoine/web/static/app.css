@@ -425,3 +425,7 @@ dialog .pad { margin: 4px 0 6px; }
   .pad-key, .pad-spacer { width: 62px; height: 62px; font-size: 24px; }
 }
 @media (prefers-reduced-motion: reduce) { .pad-dots.shake { animation: none; } }
+.journal summary { cursor: pointer; font-weight: 600; font-size: 13px; }
+.journal ul { list-style: none; margin: 10px 0 0; padding: 0; display: flex; flex-direction: column; gap: 6px; font-size: 13px; max-height: 280px; overflow-y: auto; }
+.journal li.bad { color: var(--serious); }
+.journal li .num { display: inline-block; min-width: 118px; }

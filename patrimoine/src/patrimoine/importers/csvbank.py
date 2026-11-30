@@ -149,7 +149,7 @@ def read_rows(text: str, delimiter: str) -> list[list[str]]:
     rows = []
     try:
         for row in reader:
-            cells = [c.strip() for c in row[:MAX_COLUMNS]]
+            cells = [c.strip()[:MAX_CELL_CHARS] for c in row[:MAX_COLUMNS]]
             if any(cells):
                 if len(rows) >= MAX_ROWS:
                     raise ImportProblem(TOO_MANY_ROWS)
@@ -168,7 +168,10 @@ def cell(row: list[str], index: int | None) -> str:
 # --------------------------------------------------------------------------- nombres et dates
 _DATE = re.compile(r"^(\d{1,4})[/.\-](\d{1,2})[/.\-](\d{1,4})(?:[ T]\d{1,2}[:h]\d{2}.*)?$")
 _DATE8 = re.compile(r"^(\d{4})(\d{2})(\d{2})$")
-_NUMBERISH = re.compile(r"^[-+\u2212(]?\s*\d[\d\s\u00a0\u202f.,']*\)?\s*-?\s*(?:€|EUR|EUROS?)?$", re.I)
+# quantificateurs possessifs (*+, ?+) : pas de retour arrière, temps linéaire même sur une cellule piégée
+_NUMBERISH = re.compile(r"^[-+\u2212(]?+\s*+\d[\d\s\u00a0\u202f.,']*+\)?+\s*+-?+\s*+(?:€|EUR|EUROS?)?$", re.I)
+MAX_NUMBER_CHARS = 40          # au-delà, une cellule n'est pas un montant
+MAX_CELL_CHARS = 1000          # libellés compris : une cellule plus longue est tronquée
 
 
 def parse_date(text: str, order: str = "dmy") -> date | None:
@@ -211,13 +214,16 @@ def detect_date_order(values: list[str]) -> str:
 
 def looks_number(text: str) -> bool:
     s = (text or "").strip()
-    return bool(s) and bool(_NUMBERISH.match(s)) and any(ch.isdigit() for ch in s)
+    return bool(s) and len(s) <= MAX_NUMBER_CHARS and bool(_NUMBERISH.match(s)) and any(ch.isdigit() for ch in s)
 
 
 def detect_decimal(values: list[str]) -> str:
     comma = dot = 0
     for v in values[:2000]:
-        s = re.sub(r"\s*(?:€|EUR|EUROS?)\s*$", "", (v or "").strip(), flags=re.I).rstrip("-").strip()
+        s = (v or "").strip()
+        if len(s) > MAX_NUMBER_CHARS:
+            continue
+        s = re.sub(r"(?:€|EUR|EUROS?)\s*$", "", s, flags=re.I).rstrip().rstrip("-").strip()
         if re.search(r",\d{1,2}$", s):
             comma += 1
         elif re.search(r"\.\d{1,2}$", s) and "," not in s:
@@ -227,7 +233,7 @@ def detect_decimal(values: list[str]) -> str:
 
 def parse_amount(text: str, decimal: str = ",") -> float | None:
     s = (text or "").strip()
-    if not s:
+    if not s or len(s) > MAX_NUMBER_CHARS:
         return None
     s = s.replace("\u00a0", "").replace("\u202f", "").replace(" ", "").replace("'", "")
     s = re.sub(r"(?i)(?:€|EUROS?|EUR)$", "", s)
@@ -633,7 +639,7 @@ def xlsx_rows(data: bytes) -> list[list[str]]:
         for ws in wb.worksheets:
             rows = []
             for values in ws.iter_rows(values_only=True, max_col=MAX_COLUMNS):
-                cells = [_xl_cell(v) for v in values]
+                cells = [_xl_cell(v)[:MAX_CELL_CHARS] for v in values]
                 while cells and not cells[-1]:
                     cells.pop()
                 if any(cells):
@@ -668,9 +674,12 @@ def _ofx_amount(text: str) -> float | None:
 
 def parse_ofx(text: str, encoding: str) -> ParseResult:
     """Format standard des logiciels de comptes : une balise par champ, solde inclus."""
-    blocks = re.findall(r"<STMTTRN>(.*?)</STMTTRN>", text, re.S | re.I)
-    if not blocks:      # SGML sans balise fermante
-        blocks = re.split(r"<STMTTRN>", text, flags=re.I)[1:]
+    # découpage linéaire (une recherche paresseuse « (.*?)</STMTTRN> » devient quadratique sur des balises
+    # non fermées) ; en SGML sans balise fermante, une opération va jusqu'à la suivante
+    blocks = [re.split(r"</STMTTRN>", part, maxsplit=1, flags=re.I)[0]
+              for part in re.split(r"<STMTTRN>", text, flags=re.I)[1:]]
+    if len(blocks) > MAX_ROWS:
+        raise ImportProblem(TOO_MANY_ROWS)
     rows: list[Row] = []
     skipped = 0
     for b in blocks:

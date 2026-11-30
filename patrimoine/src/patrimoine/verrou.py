@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import secrets
 import sqlite3
@@ -47,6 +48,19 @@ RECOVERY_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"   # ni 0/O ni 1/I/L : pas 
 RECOVERY_LENGTH = 16                              # 31^16 ≈ 2^79 combinaisons
 RP_ID = "localhost"                               # la biométrie n'existe que sur http://localhost:<port>
 RP_NAME = "Patrimoine"
+SETUP_CONFIRM_TTL = 600                           # juste après la création du PIN : le temps d'activer la biométrie
+JOURNAL_MAX = 1000                                # événements de sécurité gardés
+
+
+def _confirm_ttl() -> int:
+    """Durée du « mode confirmé » après une saisie du PIN (5 min ; PATRIMOINE_CONFIRM_TTL pour les essais)."""
+    try:
+        return max(1, min(3600, int(os.environ.get("PATRIMOINE_CONFIRM_TTL") or 300)))
+    except ValueError:
+        return 300
+
+
+CONFIRM_TTL = _confirm_ttl()
 
 
 
@@ -141,6 +155,58 @@ def _update(con: sqlite3.Connection, **values) -> None:
     invalidate_policy()
 
 
+# --------------------------------------------------------------------------- journal de sécurité
+EVENTS = {
+    "creation": "Code PIN créé",
+    "pin_ok": "Déverrouillé avec le code PIN",
+    "pin_echec": "Code PIN incorrect",
+    "pin_bloque": "Code PIN bloqué temporairement après plusieurs erreurs",
+    "pin_desactive": "Code PIN bloqué après 10 erreurs",
+    "secours_ok": "Déverrouillé avec le code de secours",
+    "secours_echec": "Code de secours incorrect",
+    "bio_ok": "Déverrouillé avec la biométrie",
+    "bio_echec": "Biométrie refusée",
+    "pin_change": "Code PIN modifié",
+    "secours_nouveau": "Nouveau code de secours créé",
+    "bio_ajout": "Appareil biométrique ajouté",
+    "bio_retrait": "Appareil biométrique retiré",
+    "reglages": "Réglages du verrouillage modifiés",
+    "confirmation": "Action sensible confirmée",
+    "verrouillage_partout": "Verrouillé sur tous les onglets",
+    "reinitialisation": "Verrou réinitialisé en ligne de commande",
+    "export": "Sauvegarde exportée",
+    "restauration": "Sauvegarde restaurée",
+    "effacement": "Toutes les données effacées",
+    "demo": "Données remplacées par la démonstration",
+    "banque_config": "Connexion Enable Banking configurée",
+    "banque_oubli": "Connexion Enable Banking supprimée",
+}
+SUCCESS = ("creation", "pin_ok", "secours_ok", "bio_ok")
+FAILURES = ("pin_echec", "secours_echec", "bio_echec")
+
+
+def log_event(con: sqlite3.Connection, event: str, detail: str = "") -> None:
+    """Trace d'une action sensible (jamais de code, de jeton ni de donnée bancaire)."""
+    con.execute("INSERT INTO auth_events(at, event, detail) VALUES (?, ?, ?)",
+                (datetime.now().isoformat(timespec="seconds"), event, (detail or "")[:200]))
+    con.execute("DELETE FROM auth_events WHERE id <= (SELECT MAX(id) FROM auth_events) - ?", (JOURNAL_MAX,))
+    con.commit()
+
+
+def journal(con: sqlite3.Connection, limit: int = 50) -> list[dict]:
+    rows = con.execute("SELECT at, event, detail FROM auth_events ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+    return [{"at": r["at"], "event": r["event"], "label": EVENTS.get(r["event"], r["event"]), "detail": r["detail"]}
+            for r in rows]
+
+
+def failures_since_last_success(con: sqlite3.Connection) -> int:
+    marks = ",".join("?" * len(SUCCESS))
+    last = con.execute(f"SELECT MAX(id) FROM auth_events WHERE event IN ({marks})", SUCCESS).fetchone()[0] or 0
+    marks = ",".join("?" * len(FAILURES))
+    return con.execute(f"SELECT COUNT(*) FROM auth_events WHERE id > ? AND event IN ({marks})",
+                       (last, *FAILURES)).fetchone()[0]
+
+
 def configured(con: sqlite3.Connection) -> bool:
     return bool(_row(con)["pin_hash"])
 
@@ -184,13 +250,14 @@ def status(con: sqlite3.Connection) -> dict:
     count = con.execute("SELECT COUNT(*) FROM auth_passkeys").fetchone()[0]
     return {"configured": bool(row["pin_hash"]), "pin": _pin_state(row, now()), "passkeys": count,
             "preferred": row["preferred"] if count else "pin", "idle_minutes": row["idle_minutes"],
-            "background_seconds": row["background_seconds"],
+            "background_seconds": row["background_seconds"], "has_recovery": bool(row["recovery_hash"]),
             "recovery_wait": max(0, int(round(row["recovery_blocked_until"] - now())))}
 
 
-def update_settings(con: sqlite3.Connection, *, idle_minutes: int | None = None, background_seconds: int | None = None,
-                    preferred: str | None = None) -> dict:
+def update_settings(con: sqlite3.Connection, session: "Session | None" = None, *, idle_minutes: int | None = None,
+                    background_seconds: int | None = None, preferred: str | None = None) -> dict:
     values: dict = {}
+    row = _row(con)
     if idle_minutes is not None:
         if idle_minutes not in IDLE_CHOICES:
             raise LockError(400, "Délai d'inactivité non proposé.")
@@ -203,8 +270,13 @@ def update_settings(con: sqlite3.Connection, *, idle_minutes: int | None = None,
         if preferred not in ("pin", "biometrie"):
             raise LockError(400, "Méthode de déverrouillage inconnue.")
         values["preferred"] = preferred
+    weaker = (values.get("idle_minutes", 0) > row["idle_minutes"]
+              or values.get("background_seconds", -1) > row["background_seconds"])
+    if weaker and session is not None:
+        require_confirmed(session)              # verrouiller plus tard : seulement après avoir retapé le PIN
     if values:
         _update(con, **values)
+        log_event(con, "reglages", ", ".join(f"{k}={v}" for k, v in values.items()))
     return status(con)
 
 
@@ -216,6 +288,7 @@ class Session:
     method: str                 # creation | pin | secours | biometrie
     epoch: int
     must_change: bool = False   # après le code de secours : nouveau PIN obligatoire
+    confirmed_until: float = 0  # « mode confirmé » : actions sensibles permises jusqu'à cette date
 
 
 @dataclass
@@ -258,11 +331,26 @@ def open_session(con: sqlite3.Connection, method: str, must_change: bool = False
     token = secrets.token_urlsafe(32)
     t = now()
     epoch = _row(con)["epoch"]
+    # déverrouiller vaut confirmation pendant quelques minutes (sauf code de secours : nouveau PIN d'abord)
+    confirmed = 0 if must_change else t + (SETUP_CONFIRM_TTL if method == "creation" else CONFIRM_TTL)
     with _lock:
         for key in [k for k, s in _sessions.items() if t - s.created > SESSION_MAX_AGE]:
             del _sessions[key]
-        _sessions[_key(token)] = Session(t, t, method, epoch, must_change)
+        _sessions[_key(token)] = Session(t, t, method, epoch, must_change, confirmed)
     return token
+
+
+def require_confirmed(session: Session) -> None:
+    """Actions sensibles (export, restauration, effacement, banque, biométrie, verrou affaibli) : PIN récent."""
+    if session.must_change or session.confirmed_until < now():
+        raise LockError(403, "Confirme avec ton code PIN pour continuer.", confirm=True)
+
+
+def confirm_pin(con: sqlite3.Connection, session: Session, pin: str) -> None:
+    with _attempts:
+        _check_pin(con, pin)
+        session.confirmed_until = now() + CONFIRM_TTL
+        log_event(con, "confirmation", "code PIN")
 
 
 def session_for(token: str | None, touch: bool = True) -> Session | None:
@@ -322,18 +410,22 @@ def setup(con: sqlite3.Connection, pin: str, confirmation: str) -> dict:
                 webauthn_user_id=row["webauthn_user_id"] or secrets.token_urlsafe(16),
                 created_at=datetime.now().isoformat(timespec="seconds"))
         close_all_sessions()
+        log_event(con, "creation")
         return {"token": open_session(con, "creation"), "recovery_code": shown}
 
 
 def _register_failure(con: sqlite3.Connection, row: sqlite3.Row, t: float) -> LockError:
     failures = row["pin_failures"] + 1
+    log_event(con, "pin_echec", f"{failures} d'affilée")
     if failures >= PIN_DISABLED_AFTER:
         _update(con, pin_failures=failures, pin_blocked_until=0)
+        log_event(con, "pin_desactive")
         return LockError(423, f"Code incorrect. Après {PIN_DISABLED_AFTER} essais, le code PIN est bloqué : "
                               "déverrouille avec ton code de secours ou la biométrie.", disabled=True)
     wait = BLOCKS.get(failures, 0)
     _update(con, pin_failures=failures, pin_blocked_until=t + wait if wait else 0)
     if wait:
+        log_event(con, "pin_bloque", _duration(wait))
         left = PIN_DISABLED_AFTER - failures
         return LockError(429, f"Code incorrect, trop d'essais d'affilée : attends {_duration(wait)} avant de réessayer. "
                               f"Encore {left} essai{'s' if left > 1 else ''} avant le blocage du code PIN.",
@@ -371,10 +463,18 @@ def _check_pin(con: sqlite3.Connection, pin: str) -> None:
         _update(con, pin_hash=_hash(pin))
 
 
+def _opened(con: sqlite3.Connection, event: str, method: str, must_change: bool = False) -> dict:
+    """Session ouverte ; on signale les essais ratés depuis la dernière ouverture (tentative d'intrusion ?)."""
+    failed = failures_since_last_success(con)
+    log_event(con, event)
+    return {"token": open_session(con, method, must_change=must_change), "must_change": must_change,
+            "failed_attempts": failed}
+
+
 def unlock_pin(con: sqlite3.Connection, pin: str) -> dict:
     with _attempts:
         _check_pin(con, pin)
-        return {"token": open_session(con, "pin"), "must_change": False}
+        return _opened(con, "pin_ok", "pin")
 
 
 def unlock_recovery(con: sqlite3.Connection, code: str) -> dict:
@@ -389,18 +489,22 @@ def unlock_recovery(con: sqlite3.Connection, code: str) -> dict:
         raw = normalize_recovery(code)
         if len(raw) != RECOVERY_LENGTH or not _matches(row["recovery_hash"], raw):
             failures = row["recovery_failures"] + 1
+            log_event(con, "secours_echec")
             wait = RECOVERY_BLOCKS.get(failures, 3600 if failures > max(RECOVERY_BLOCKS) else 0)
             _update(con, recovery_failures=failures, recovery_blocked_until=t + wait if wait else 0)
             if wait:
                 raise LockError(429, f"Code de secours incorrect. Réessaie dans {_duration(wait)}.", wait=wait)
             raise LockError(401, "Code de secours incorrect.")
-        # le code de secours prouve l'identité : on remet les compteurs à zéro et on fait choisir un nouveau PIN
-        _update(con, recovery_failures=0, recovery_blocked_until=0, pin_failures=0, pin_blocked_until=0)
-        return {"token": open_session(con, "secours", must_change=True), "must_change": True}
+        # le code de secours prouve l'identité ; il est consommé (usage unique) et un nouveau PIN est exigé,
+        # avec un nouveau code de secours donné à ce moment-là
+        _update(con, recovery_hash=None, recovery_failures=0, recovery_blocked_until=0, pin_failures=0,
+                pin_blocked_until=0)
+        return _opened(con, "secours_ok", "secours", must_change=True)
 
 
 def change_pin(con: sqlite3.Connection, session: Session, token: str, current: str | None, new: str,
-               confirmation: str) -> None:
+               confirmation: str) -> str | None:
+    """Nouveau PIN ; après un code de secours, renvoie le nouveau code de secours (l'ancien a été consommé)."""
     with _attempts:
         if not session.must_change:
             _check_pin(con, current or "")
@@ -411,9 +515,19 @@ def change_pin(con: sqlite3.Connection, session: Session, token: str, current: s
             raise LockError(400, why)
         if _matches(_row(con)["pin_hash"], new):
             raise LockError(400, "Choisis un code différent de l'ancien.")
-        _update(con, pin_hash=_hash(new), pin_failures=0, pin_blocked_until=0)
+        recovery = None
+        if session.must_change:
+            recovery, recovery_hash = new_recovery_code()
+            _update(con, pin_hash=_hash(new), pin_failures=0, pin_blocked_until=0, recovery_hash=recovery_hash)
+        else:
+            _update(con, pin_hash=_hash(new), pin_failures=0, pin_blocked_until=0)
         session.must_change = False
+        session.confirmed_until = now() + CONFIRM_TTL
         close_other_sessions(token)
+        log_event(con, "pin_change")
+        if recovery:
+            log_event(con, "secours_nouveau")
+        return recovery
 
 
 def regenerate_recovery(con: sqlite3.Connection, pin: str) -> str:
@@ -421,6 +535,7 @@ def regenerate_recovery(con: sqlite3.Connection, pin: str) -> str:
         _check_pin(con, pin)
         shown, recovery_hash = new_recovery_code()
         _update(con, recovery_hash=recovery_hash, recovery_failures=0, recovery_blocked_until=0)
+        log_event(con, "secours_nouveau")
         return shown
 
 
@@ -433,6 +548,7 @@ def reset(con: sqlite3.Connection) -> None:
         _update(con, pin_hash=None, recovery_hash=None, pin_failures=0, pin_blocked_until=0, recovery_failures=0,
                 recovery_blocked_until=0, preferred="pin", epoch=row["epoch"] + 1)
         close_all_sessions()
+        log_event(con, "reinitialisation")
 
 
 # --------------------------------------------------------------------------- biométrie (WebAuthn)
@@ -465,11 +581,16 @@ def _take_challenge(credential: dict, purpose: str) -> bytes:
     return challenge
 
 
-def origin_for(host: str) -> str:
-    """Origine attendue dans la réponse du navigateur ; la biométrie exige l'adresse localhost."""
+def expected_origin(port: int) -> str:
+    """Origine attendue dans la réponse du navigateur : http://localhost et le port où CE serveur écoute.
+    Jamais déduite de l'en-tête Host, que n'importe quel programme peut falsifier (une page piégée sur un
+    autre port de localhost pourrait sinon faire valider sa propre réponse biométrique)."""
+    return f"http://{RP_ID}:{int(port)}"
+
+
+def check_host(host: str) -> None:
     if (host or "").split(":")[0] != RP_ID:
         raise LockError(400, f"La biométrie fonctionne seulement à l'adresse http://localhost (pas {host}).")
-    return f"http://{host}"
 
 
 def list_passkeys(con: sqlite3.Connection) -> list[dict]:
@@ -517,8 +638,8 @@ def register_passkey(con: sqlite3.Connection, credential: dict, origin: str, att
         verified = verify_registration_response(credential=credential, expected_challenge=challenge,
                                                 expected_rp_id=RP_ID, expected_origin=origin,
                                                 require_user_verification=True)
-    except (WebAuthnException, KeyError, TypeError, ValueError) as exc:
-        raise LockError(400, f"La biométrie n'a pas pu être vérifiée : {exc}") from exc
+    except Exception as exc:                    # aucune trace interne renvoyée
+        raise LockError(400, "La biométrie n'a pas pu être vérifiée : recommence.") from exc
     transports = [t for t in ((credential.get("response") or {}).get("transports") or [])
                   if t in ("usb", "nfc", "ble", "smart-card", "internal", "cable", "hybrid")]
     label = "Cet appareil" if attachment == "platform" else (
@@ -533,14 +654,17 @@ def register_passkey(con: sqlite3.Connection, credential: dict, origin: str, att
     except sqlite3.IntegrityError as exc:
         raise LockError(409, "Cette clé d'accès est déjà enregistrée.") from exc
     con.commit()
+    log_event(con, "bio_ajout", label)
     return {"id": cur.lastrowid, "name": name}
 
 
 def delete_passkey(con: sqlite3.Connection, passkey_id: int) -> None:
-    con.execute("DELETE FROM auth_passkeys WHERE id = ?", (passkey_id,))
+    deleted = con.execute("DELETE FROM auth_passkeys WHERE id = ?", (passkey_id,)).rowcount
     if not con.execute("SELECT COUNT(*) FROM auth_passkeys").fetchone()[0]:
         _update(con, preferred="pin")
     con.commit()
+    if deleted:
+        log_event(con, "bio_retrait")
 
 
 def authentication_options(con: sqlite3.Connection) -> dict:
@@ -568,10 +692,10 @@ def authentication_options(con: sqlite3.Connection) -> dict:
     return json.loads(options_to_json(options))
 
 
-def unlock_passkey(con: sqlite3.Connection, credential: dict, origin: str) -> dict:
+def _verify_assertion(con: sqlite3.Connection, credential: dict, origin: str) -> None:
+    """Vérifie une réponse biométrique (défi émis ici, origine, signature, vérification de l'utilisateur)."""
     from webauthn import verify_authentication_response
     from webauthn.helpers import base64url_to_bytes, bytes_to_base64url
-    from webauthn.helpers.exceptions import WebAuthnException
     if not isinstance(credential, dict):
         raise LockError(400, "Réponse biométrique illisible.")
     challenge = _take_challenge(credential, "deverrouillage")
@@ -581,6 +705,7 @@ def unlock_passkey(con: sqlite3.Connection, credential: dict, origin: str) -> di
         raise LockError(400, "Réponse biométrique illisible.") from exc
     row = con.execute("SELECT * FROM auth_passkeys WHERE credential_id = ?", (cred_id,)).fetchone()
     if row is None:
+        log_event(con, "bio_echec", "clé inconnue")
         raise LockError(401, "Cette clé d'accès n'est pas (ou plus) enregistrée dans Patrimoine.")
     try:
         verified = verify_authentication_response(credential=credential, expected_challenge=challenge,
@@ -588,13 +713,25 @@ def unlock_passkey(con: sqlite3.Connection, credential: dict, origin: str) -> di
                                                   credential_public_key=row["public_key"],
                                                   credential_current_sign_count=row["sign_count"],
                                                   require_user_verification=True)
-    except (WebAuthnException, KeyError, TypeError, ValueError) as exc:
+    except Exception as exc:                    # signature, origine, site, vérification absente…
+        log_event(con, "bio_echec", "vérification refusée")
         raise LockError(401, "Biométrie refusée : la vérification a échoué. Utilise ton code PIN.") from exc
+    con.execute("UPDATE auth_passkeys SET sign_count = ?, last_used_at = ? WHERE id = ?",
+                (verified.new_sign_count, datetime.now().isoformat(timespec="seconds"), row["id"]))
+    con.commit()
+
+
+def unlock_passkey(con: sqlite3.Connection, credential: dict, origin: str) -> dict:
     with _attempts:
-        con.execute("UPDATE auth_passkeys SET sign_count = ?, last_used_at = ? WHERE id = ?",
-                    (verified.new_sign_count, datetime.now().isoformat(timespec="seconds"), row["id"]))
-        con.commit()
+        _verify_assertion(con, credential, origin)
         # la biométrie prouve l'identité : le PIN redevient utilisable s'il était bloqué
         if _row(con)["pin_failures"]:
             _update(con, pin_failures=0, pin_blocked_until=0)
-        return {"token": open_session(con, "biometrie"), "must_change": False}
+        return _opened(con, "bio_ok", "biometrie")
+
+
+def confirm_passkey(con: sqlite3.Connection, session: Session, credential: dict, origin: str) -> None:
+    with _attempts:
+        _verify_assertion(con, credential, origin)
+        session.confirmed_until = now() + CONFIRM_TTL
+        log_event(con, "confirmation", "biométrie")

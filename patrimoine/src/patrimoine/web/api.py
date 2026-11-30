@@ -17,19 +17,22 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
-from fastapi import Depends, FastAPI, HTTPException, Request
+from typing import Annotated
+
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from patrimoine import __version__, analytics, config, db, demo, store
+from patrimoine import __version__, analytics, config, db, demo, store, verrou
 from patrimoine import categories as cats
 from patrimoine.importers import csvbank
 from patrimoine.sync import enablebanking as eb
 from patrimoine.web import verrou_api
 from patrimoine.web.guard import Guard
+from patrimoine.web.verrou_api import confirmed, session as current_session
 
 log = logging.getLogger("patrimoine")
 
@@ -90,7 +93,7 @@ app.mount("/static", StaticFiles(directory=STATIC), name="static")
 # --------------------------------------------------------------------------- protections du serveur local
 # - noms d'hôte autorisés : bloque le « DNS rebinding » (un domaine qui pointe soudain vers 127.0.0.1) ;
 # - guard.py : anti-CSRF, verrou (jeton obligatoire sur /api), taille des requêtes, en-têtes de sécurité.
-ALLOWED_HOSTS = ["localhost", "127.0.0.1", "penguin.linux.test"]
+ALLOWED_HOSTS = ["localhost", "127.0.0.1"]
 app.include_router(verrou_api.router)
 app.add_middleware(Guard)
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=ALLOWED_HOSTS)     # ajouté en dernier : passe en premier
@@ -102,6 +105,25 @@ def get_con():
         yield con
     finally:
         con.close()
+
+
+def get_ro():
+    """Pages qui ne font que lire : connexion en lecture seule (moindre privilège)."""
+    con = db.connect_readonly()
+    try:
+        yield con
+    finally:
+        con.close()
+
+
+@app.exception_handler(verrou.LockError)
+async def lock_refused(_: Request, exc: verrou.LockError):
+    return JSONResponse({"detail": str(exc), **exc.extra}, status_code=exc.status)
+
+
+# bornes des entrées : montants finis et raisonnables, textes courts, mois au format AAAA-MM
+Money = Annotated[float, Field(allow_inf_nan=False, ge=-1e12, le=1e12)]
+Month = Annotated[str | None, Query(pattern=r"^\d{4}-(0[1-9]|1[0-2])$")]
 
 
 @app.exception_handler(RequestValidationError)
@@ -129,7 +151,7 @@ def health() -> dict:
 
 
 @app.get("/api/meta")
-def meta(con=Depends(get_con)) -> dict:
+def meta(con=Depends(get_ro)) -> dict:
     return {
         "version": VERSION,
         "categories": [{"id": c.id, "label": c.label, "kind": c.kind, "icon": c.icon} for c in cats.CATEGORIES],
@@ -151,41 +173,43 @@ def meta(con=Depends(get_con)) -> dict:
 
 
 @app.get("/api/overview")
-def overview(month: str | None = None, con=Depends(get_con)) -> dict:
+def overview(month: Month = None, con=Depends(get_ro)) -> dict:
     return analytics.overview(con, month)
 
 
 @app.get("/api/spending")
-def spending(month: str | None = None, con=Depends(get_con)) -> dict:
+def spending(month: Month = None, con=Depends(get_ro)) -> dict:
     return analytics.spending(con, month)
 
 
 @app.get("/api/investments")
-def investments(con=Depends(get_con)) -> dict:
+def investments(con=Depends(get_ro)) -> dict:
     return analytics.investments(con)
 
 
 @app.get("/api/goals")
-def goals(con=Depends(get_con)) -> dict:
+def goals(con=Depends(get_ro)) -> dict:
     return analytics.goals_page(con)
 
 
 @app.get("/api/accounts")
-def accounts(con=Depends(get_con)) -> dict:
+def accounts(con=Depends(get_ro)) -> dict:
     return analytics.accounts_page(con)
 
 
 # --------------------------------------------------------------------------- opérations
 @app.get("/api/transactions")
-def transactions(month: str | None = None, q: str = "", category: str = "", account: int | None = None,
-                 kind: str = "", limit: int = 100, offset: int = 0, con=Depends(get_con)) -> dict:
+def transactions(month: Month = None, q: Annotated[str, Query(max_length=200)] = "",
+                 category: Annotated[str, Query(max_length=40)] = "", account: int | None = None,
+                 kind: Annotated[str, Query(max_length=20)] = "", limit: int = 100, offset: int = 0,
+                 con=Depends(get_ro)) -> dict:
     return store.list_transactions(con, month=month, q=q, category=category, account_id=account, kind=kind,
                                    limit=max(1, min(limit, 1000)), offset=max(offset, 0))
 
 
 class TxPatch(BaseModel):
-    category: str | None = None
-    note: str | None = None
+    category: str | None = Field(default=None, max_length=40)
+    note: str | None = Field(default=None, max_length=500)
 
 
 @app.patch("/api/transactions/{tx_id}")
@@ -204,10 +228,10 @@ def remove_transaction(tx_id: int, con=Depends(get_con)) -> dict:
 
 class TxNew(BaseModel):
     account_id: int
-    date: str
-    label: str
-    amount: float
-    category: str | None = None
+    date: str = Field(max_length=10)
+    label: str = Field(max_length=300)
+    amount: Money
+    category: str | None = Field(default=None, max_length=40)
 
 
 @app.post("/api/transactions")
@@ -225,13 +249,13 @@ def new_transaction(body: TxNew, con=Depends(get_con)) -> dict:
 
 # --------------------------------------------------------------------------- règles
 class RuleNew(BaseModel):
-    pattern: str
-    category: str
+    pattern: str = Field(max_length=100)
+    category: str = Field(max_length=40)
     apply: bool = True
 
 
 @app.get("/api/rules")
-def rules(con=Depends(get_con)) -> list[dict]:
+def rules(con=Depends(get_ro)) -> list[dict]:
     return store.list_rules(con)
 
 
@@ -250,10 +274,10 @@ def remove_rule(rule_id: int, con=Depends(get_con)) -> dict:
 
 # --------------------------------------------------------------------------- comptes
 class AccountIn(BaseModel):
-    name: str | None = None
-    institution: str | None = None
-    type: str | None = None
-    balance: float | None = None
+    name: str | None = Field(default=None, max_length=80)
+    institution: str | None = Field(default=None, max_length=80)
+    type: str | None = Field(default=None, max_length=20)
+    balance: Money | None = None
 
 
 @app.post("/api/accounts")
@@ -287,12 +311,12 @@ def remove_account(account_id: int, con=Depends(get_con)) -> dict:
 
 # --------------------------------------------------------------------------- import de relevés
 class ImportIn(BaseModel):
-    filename: str = ""
-    content: str                      # fichier encodé en base64
-    mapping: dict[str, Any] | None = None
+    filename: str = Field(default="", max_length=255)
+    content: str                      # fichier encodé en base64 (taille bornée par guard.py)
+    mapping: dict[str, int | None] | None = Field(default=None, max_length=20)
     account_id: int | None = None
     new_account: AccountIn | None = None
-    balance: float | None = None
+    balance: Money | None = None
 
 
 def _decode_upload(body: ImportIn) -> bytes:
@@ -381,15 +405,15 @@ def import_commit(body: ImportIn, con=Depends(get_con)) -> dict:
 # --------------------------------------------------------------------------- placements
 class HoldingIn(BaseModel):
     account_id: int
-    name: str = ""
-    code: str = ""
-    asset_class: str | None = None
-    quantity: float | None = None
-    unit_price: float | None = None
-    pru: float | None = None
-    value: float | None = None
-    invested: float | None = None
-    fees_pct: float | None = 0
+    name: str = Field(default="", max_length=120)
+    code: str = Field(default="", max_length=30)
+    asset_class: str | None = Field(default=None, max_length=30)
+    quantity: Money | None = None
+    unit_price: Money | None = None
+    pru: Money | None = None
+    value: Money | None = None
+    invested: Money | None = None
+    fees_pct: Annotated[float, Field(allow_inf_nan=False, ge=0, le=100)] | None = 0
 
 
 @app.post("/api/holdings")
@@ -416,12 +440,12 @@ def remove_holding(holding_id: int, con=Depends(get_con)) -> dict:
 
 # --------------------------------------------------------------------------- objectifs
 class GoalIn(BaseModel):
-    name: str
-    target: float
-    saved: float | None = 0
+    name: str = Field(max_length=80)
+    target: Money
+    saved: Money | None = 0
     account_id: int | None = None
-    deadline: str | None = None
-    monthly: float | None = 0
+    deadline: str | None = Field(default=None, max_length=10)
+    monthly: Money | None = 0
 
 
 @app.post("/api/goals")
@@ -448,7 +472,7 @@ def remove_goal(goal_id: int, con=Depends(get_con)) -> dict:
 
 # --------------------------------------------------------------------------- réglages et données
 @app.get("/api/settings")
-def settings(con=Depends(get_con)) -> dict:
+def settings(con=Depends(get_ro)) -> dict:
     return store.get_settings(con)
 
 
@@ -464,7 +488,8 @@ def put_settings(body: dict[str, Any], con=Depends(get_con)) -> dict:
 
 
 @app.put("/api/budgets")
-def put_budgets(body: dict[str, float | None], con=Depends(get_con)) -> dict:
+def put_budgets(body: Annotated[dict[str, Annotated[float, Field(allow_inf_nan=False, ge=0, le=1e9)] | None],
+                                Field(max_length=60)], con=Depends(get_con)) -> dict:
     try:
         return {k: store.euros(v) for k, v in store.set_budgets(con, body).items()}
     except ValueError as exc:
@@ -472,7 +497,8 @@ def put_budgets(body: dict[str, float | None], con=Depends(get_con)) -> dict:
 
 
 @app.get("/api/export")
-def export(con=Depends(get_con)) -> Response:
+def export(_s=Depends(confirmed), con=Depends(get_con)) -> Response:
+    verrou.log_event(con, "export")
     payload = json.dumps(store.export_all(con), ensure_ascii=False, indent=1)
     name = f"patrimoine-sauvegarde-{date.today().isoformat()}.json"
     return Response(payload, media_type="application/json",
@@ -480,11 +506,13 @@ def export(con=Depends(get_con)) -> Response:
 
 
 @app.post("/api/restore")
-def restore(body: dict[str, Any], con=Depends(get_con)) -> dict:
+def restore(body: dict[str, Any], _s=Depends(confirmed), con=Depends(get_con)) -> dict:
     try:
-        return {"restored": store.restore_all(con, body)}
+        restored = store.restore_all(con, body)
     except (ValueError, KeyError) as exc:
         raise bad(exc) from exc
+    verrou.log_event(con, "restauration", f"{restored.get('transactions', 0)} opérations")
+    return {"restored": restored}
 
 
 class DemoIn(BaseModel):
@@ -492,10 +520,13 @@ class DemoIn(BaseModel):
 
 
 @app.post("/api/demo")
-def load_demo(body: DemoIn, con=Depends(get_con)) -> dict:
+def load_demo(body: DemoIn, s=Depends(current_session), con=Depends(get_con)) -> dict:
     """La démo remplace toutes les données : confirmation obligatoire dès qu'il y a des données réelles."""
-    if store.data_origin(con)["real"] and body.confirm != "DEMO":
-        raise HTTPException(400, "Des données réelles existent : la démo les remplacerait. Confirmation manquante.")
+    if store.data_origin(con)["real"]:
+        if body.confirm != "DEMO":
+            raise HTTPException(400, "Des données réelles existent : la démo les remplacerait. Confirmation manquante.")
+        verrou.require_confirmed(s)
+        verrou.log_event(con, "demo")
     return demo.load_demo(con)
 
 
@@ -504,11 +535,12 @@ class WipeIn(BaseModel):
 
 
 @app.post("/api/wipe")
-def wipe(body: WipeIn, con=Depends(get_con)) -> dict:
+def wipe(body: WipeIn, _s=Depends(confirmed), con=Depends(get_con)) -> dict:
     """Efface toutes les données ; garde le prénom, les objectifs chiffrés et la connexion bancaire configurée."""
     if body.confirm != "EFFACER":
         raise HTTPException(400, "Confirmation manquante.")
     store.wipe(con, keep_settings=True)
+    verrou.log_event(con, "effacement")
     return {"ok": True}
 
 
@@ -528,22 +560,23 @@ def _bank(exc: Exception) -> HTTPException:
 
 
 @app.get("/api/banques")
-def banques(con=Depends(get_con)) -> dict:
+def banques(con=Depends(get_ro)) -> dict:
     return eb.overview(con)
 
 
 class BankConfigIn(BaseModel):
-    app_id: str
-    private_key: str | None = None
-    redirect_url: str = ""
+    app_id: str = Field(max_length=64)
+    private_key: str | None = Field(default=None, max_length=20000)
+    redirect_url: str = Field(default="", max_length=300)
 
 
 @app.post("/api/banques/config")
-def bank_config(body: BankConfigIn, con=Depends(get_con)) -> dict:
+def bank_config(body: BankConfigIn, _s=Depends(confirmed), con=Depends(get_con)) -> dict:
     try:
         eb.save_credentials(con, body.app_id, body.private_key, body.redirect_url)
     except eb.BankError as exc:
         raise _bank(exc) from exc
+    verrou.log_event(con, "banque_config", "nouvelle clé" if body.private_key else "clé gardée")
     try:
         application = eb.client_for(con).application()
     except eb.BankError as exc:
@@ -555,8 +588,9 @@ def bank_config(body: BankConfigIn, con=Depends(get_con)) -> dict:
 
 
 @app.delete("/api/banques/config")
-def bank_forget(con=Depends(get_con)) -> dict:
+def bank_forget(_s=Depends(confirmed), con=Depends(get_con)) -> dict:
     eb.forget_credentials(con)
+    verrou.log_event(con, "banque_oubli")
     return {"ok": True}
 
 
@@ -564,7 +598,7 @@ _aspsp_cache: dict[str, list] = {}
 
 
 @app.get("/api/banques/aspsps")
-def bank_list(country: str = "FR", con=Depends(get_con)) -> list[dict]:
+def bank_list(country: Annotated[str, Query(max_length=3)] = "FR", con=Depends(get_ro)) -> list[dict]:
     country = country.upper()[:2]
     if country not in _aspsp_cache:
         try:
@@ -583,10 +617,10 @@ def bank_list(country: str = "FR", con=Depends(get_con)) -> list[dict]:
 
 
 class BankConnectIn(BaseModel):
-    name: str
-    country: str
+    name: str = Field(max_length=200)
+    country: str = Field(max_length=3)
     link_id: int | None = None
-    max_validity: int | None = None
+    max_validity: int | None = Field(default=None, ge=0, le=10**9)
 
 
 @app.post("/api/banques/connexion")
@@ -600,8 +634,9 @@ def bank_connect(body: BankConnectIn, con=Depends(get_con)) -> dict:
 
 
 @app.get("/api/banques/retour")
-def bank_return(code: str = "", state: str = "", error: str = "", error_description: str = "",
-                con=Depends(get_con)):
+def bank_return(code: Annotated[str, Query(max_length=2048)] = "", state: Annotated[str, Query(max_length=200)] = "",
+                error: Annotated[str, Query(max_length=200)] = "",
+                error_description: Annotated[str, Query(max_length=500)] = "", con=Depends(get_con)):
     """Adresse de retour déclarée chez Enable Banking : la banque y renvoie après l'identification."""
     try:
         if error:
@@ -615,7 +650,7 @@ def bank_return(code: str = "", state: str = "", error: str = "", error_descript
 
 
 class BankPasteIn(BaseModel):
-    url: str
+    url: str = Field(max_length=4096)
 
 
 @app.post("/api/banques/retour")
@@ -630,7 +665,7 @@ def bank_return_pasted(body: BankPasteIn, con=Depends(get_con)) -> dict:
 
 class BankMapIn(BaseModel):
     link_id: int
-    accounts: list[dict[str, Any]]
+    accounts: list[dict[str, Any]] = Field(max_length=50)
 
 
 @app.post("/api/banques/comptes")

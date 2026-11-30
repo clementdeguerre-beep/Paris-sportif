@@ -137,6 +137,12 @@ CREATE TABLE IF NOT EXISTS auth_lock (
     created_at             TEXT,
     updated_at             TEXT
 );
+CREATE TABLE IF NOT EXISTS auth_events (         -- journal de sécurité (déverrouillages, échecs, actions sensibles)
+    id     INTEGER PRIMARY KEY AUTOINCREMENT,
+    at     TEXT NOT NULL,
+    event  TEXT NOT NULL,
+    detail TEXT NOT NULL DEFAULT ''
+);
 CREATE TABLE IF NOT EXISTS auth_passkeys (       -- biométrie : clé publique seulement, rien de biométrique
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
     credential_id TEXT NOT NULL UNIQUE,              -- base64url
@@ -154,6 +160,18 @@ TABLES = ["settings", "accounts", "imports", "transactions", "holdings", "valuat
 # les sauvegardes n'emportent pas les sessions bancaires : on reconnecte la banque après une restauration
 BACKUP_TABLES = [t for t in TABLES if not t.startswith("bank_")]
 # les tables auth_* (verrou) ne figurent dans aucune de ces listes : ni exportées, ni restaurées, ni effacées
+
+
+def connect_readonly(path: Path | str | None = None) -> sqlite3.Connection:
+    """Connexion en lecture seule pour les pages qui ne font que lire (moindre privilège : une éventuelle
+    injection n'y pourrait rien écrire). La base est créée au besoin par une connexion normale."""
+    path = Path(path) if path else config.db_path()
+    if not path.exists():
+        connect(path).close()
+    con = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, check_same_thread=False, timeout=10)
+    con.row_factory = sqlite3.Row
+    con.execute("PRAGMA query_only = ON")
+    return con
 
 
 def connect(path: Path | str | None = None) -> sqlite3.Connection:

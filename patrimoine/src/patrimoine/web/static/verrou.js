@@ -10,8 +10,9 @@ const Verrou = (() => {
   let token = null;                 // jeton de session : en mémoire seulement
   let status = null;                // dernier état public renvoyé par /api/verrou
   let unlocked = false;
-  let hooks = { onUnlock: async () => {}, onLock: () => {} };
-  let resume = null;                // action à reprendre après déverrouillage (coller l'adresse de la banque…)
+  let hooks = { onUnlock: async () => {}, onLock: () => {}, onResume: async () => {} };
+  let resume = null;                // étape à reprendre après déverrouillage (données simples, ex. coller l'adresse de la banque)
+  let unlockInfo = {};              // ce que le serveur signale à l'ouverture (essais ratés depuis la dernière fois)
   let lastActivity = Date.now();
   let lastBeat = 0;
   let hiddenAt = null;
@@ -32,6 +33,13 @@ const Verrou = (() => {
     key: '<circle cx="8" cy="15" r="4"/><path d="M10.8 12.2L20 3M16 7l3 3M14 9l2 2"/>',
   };
   const svg = (name, size = 22) => `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${SVG[name]}</svg>`;
+
+  const NOTE = "patrimoine-verrou";
+  function remember(note) { try { sessionStorage.setItem(NOTE, JSON.stringify(note)); } catch { /* stockage indisponible */ } }
+  function recall() {
+    try { const v = JSON.parse(sessionStorage.getItem(NOTE) || "null"); sessionStorage.removeItem(NOTE); return v || {}; }
+    catch { return {}; }
+  }
 
   // ---------------------------------------------------------------- appels au serveur
   async function call(path, { method = "GET", body } = {}) {
@@ -276,6 +284,20 @@ const Verrou = (() => {
       ceremony = false;
     }
   }
+  async function confirmBio() {
+    const support = await bioSupport();
+    if (!support.webauthn || !support.hostOk) throw new Error("Biométrie indisponible ici : tape ton code PIN.");
+    ceremony = true;
+    try {
+      const opts = await call("/api/verrou/biometrie/options", { method: "POST" });
+      const cred = await navigator.credentials.get({ publicKey: toGet(opts) });
+      await call("/api/verrou/confirmer", { method: "POST", body: { credential: credentialJSON(cred) } });
+    } catch (err) {
+      throw new Error(bioError(err));
+    } finally {
+      ceremony = false;
+    }
+  }
   async function enroll() {
     const support = await bioSupport();
     if (!support.webauthn) throw new Error("Ce navigateur ne propose pas la biométrie (WebAuthn).");
@@ -460,10 +482,11 @@ const Verrou = (() => {
       onComplete: async (pin) => {
         if (pin !== first) { newPin("Les deux codes ne correspondent pas. Recommence."); return null; }
         try {
-          status = (await call("/api/verrou/changer", { method: "POST", body: { new: first, confirmation: pin } })).status;
-          // le code de secours vient de servir : on en donne un neuf
-          const fresh = await call("/api/verrou/secours/nouveau", { method: "POST", body: { pin: first } });
-          showRecovery(fresh.recovery_code, () => finish(), "Ton nouveau code de secours");
+          const res = await call("/api/verrou/changer", { method: "POST", body: { new: first, confirmation: pin } });
+          status = res.status;
+          // l'ancien code de secours a été consommé : le serveur en donne un neuf
+          if (res.recovery_code) showRecovery(res.recovery_code, () => finish(), "Ton nouveau code de secours");
+          else await finish();
         } catch (err) {
           if (err.status === 401 && err.data.locked) { showLock("Session expirée : recommence avec ton code de secours."); return null; }
           newPin(err.message);
@@ -477,6 +500,7 @@ const Verrou = (() => {
   async function opened(res) {
     token = res.token;
     status = res.status || status;
+    unlockInfo = { failedAttempts: res.failed_attempts || 0 };
     if (res.must_change) { newPin(); return; }
     await finish();
   }
@@ -485,11 +509,12 @@ const Verrou = (() => {
     uncover();
     lastActivity = Date.now();
     lastBeat = Date.now();
-    try { await hooks.onUnlock(); } catch (err) { console.error(err); }
+    try { await hooks.onUnlock(unlockInfo); } catch (err) { console.error(err); }
+    unlockInfo = {};
     if (resume) {
-      const fn = resume;
+      const data = resume;
       resume = null;
-      try { await fn(); } catch (err) { console.error(err); }
+      try { await hooks.onResume(data); } catch (err) { console.error(err); }
     }
   }
   const REASONS = {
@@ -498,17 +523,21 @@ const Verrou = (() => {
     expire: () => "Session expirée : tape ton code PIN pour continuer.",
     manuel: () => "",
   };
-  function lock(reason = "manuel") {
+  function lock(reason = "manuel", { everywhere = reason === "manuel", reload = true } = {}) {
     if (!unlocked) return;
     unlocked = false;
     const old = token;
     token = null;
     clearTimeout(bgTimer);
     hiddenAt = null;
-    if (old) fetch("/api/verrou/verrouiller", { method: "POST", headers: { Authorization: `Bearer ${old}` }, keepalive: true, cache: "no-store" }).catch(() => {});
+    if (old) {
+      fetch("/api/verrou/verrouiller", { method: "POST", keepalive: true, cache: "no-store",
+        headers: { Authorization: `Bearer ${old}`, "Content-Type": "application/json" }, body: JSON.stringify({ everywhere }) }).catch(() => {});
+    }
     try { hooks.onLock(reason); } catch (err) { console.error(err); }
-    autoBioTried = false;
-    showLock((REASONS[reason] || REASONS.manuel)());
+    remember({ message: (REASONS[reason] || REASONS.manuel)(), resume });
+    resume = null;
+    if (reload) location.reload();
   }
 
   // activité : clavier, souris, toucher, défilement (le serveur est prévenu au plus une fois par minute)
@@ -518,14 +547,14 @@ const Verrou = (() => {
       lastBeat = Date.now();
       call("/api/verrou/actif", { method: "POST" })
         .then((r) => { if (status && r) status.idle_minutes = r.idle_minutes; })
-        .catch((err) => { if (err.status === 401) lock("expire"); });
+        .catch((err) => { if (err.status === 401) lock("expire", { everywhere: false }); });
     }
   }
   for (const ev of ["pointerdown", "keydown", "wheel", "touchstart", "scroll"]) document.addEventListener(ev, activity, { capture: true, passive: true });
   let lastMove = 0;
   document.addEventListener("pointermove", () => { const t = Date.now(); if (t - lastMove > 1000) { lastMove = t; activity(); } }, { passive: true });
   setInterval(() => {
-    if (unlocked && !ceremony && Date.now() - lastActivity > ((status && status.idle_minutes) || 5) * 60000) lock("inactivite");
+    if (unlocked && !ceremony && Date.now() - lastActivity > ((status && status.idle_minutes) || 5) * 60000) lock("inactivite", { everywhere: false });
   }, IDLE_CHECK_MS);
 
   // arrière-plan : onglet masqué, fenêtre réduite, écran verrouillé, page quittée
@@ -533,23 +562,39 @@ const Verrou = (() => {
     if (!unlocked || ceremony) return;
     const delay = ((status && status.background_seconds) || 0) * 1000;
     if (document.visibilityState === "hidden") {
-      if (!delay) { lock("arriere-plan"); return; }
+      if (!delay) { lock("arriere-plan", { everywhere: false }); return; }
       hiddenAt = Date.now();
       clearTimeout(bgTimer);
-      bgTimer = setTimeout(() => lock("arriere-plan"), delay);
+      bgTimer = setTimeout(() => lock("arriere-plan", { everywhere: false }), delay);
     } else {
       clearTimeout(bgTimer);
-      if (hiddenAt && Date.now() - hiddenAt >= delay) lock("arriere-plan");
+      if (hiddenAt && Date.now() - hiddenAt >= delay) lock("arriere-plan", { everywhere: false });
       hiddenAt = null;
     }
   });
-  window.addEventListener("pagehide", () => { if (unlocked) lock("arriere-plan"); });
-  window.addEventListener("pageshow", (e) => { if (e.persisted && !unlocked) showLock(); });
+  window.addEventListener("pagehide", () => { if (unlocked) lock("arriere-plan", { reload: false }); });
+  window.addEventListener("pageshow", (e) => { if (e.persisted) location.reload(); });   // retour arrière : page neuve
+
+  // les autres onglets voient tout de suite un verrouillage « partout » ou une session expirée
+  setInterval(async () => {
+    if (!unlocked || !token || document.visibilityState !== "visible") return;
+    try {
+      const r = await fetch("/api/verrou/session", { headers: { Authorization: `Bearer ${token}` }, cache: "no-store" });
+      if (r.status === 401) lock("expire", { everywhere: false });
+    } catch { /* serveur arrêté : la prochaine action le dira */ }
+  }, 15000);
 
   return {
-    start(h) { hooks = { ...hooks, ...h }; cover(); return showLock(); },
+    start(h) {
+      hooks = { ...hooks, ...h };
+      const note = recall();
+      resume = note.resume || null;
+      cover();
+      return showLock(typeof note.message === "string" ? note.message : "");
+    },
     lock,
-    expired() { lock("expire"); },
+    expired() { lock("expire", { everywhere: false }); },
+    confirmBio,
     isUnlocked: () => unlocked,
     authHeader: () => (token ? { Authorization: `Bearer ${token}` } : {}),
     call,

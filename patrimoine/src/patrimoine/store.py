@@ -76,10 +76,32 @@ def get_settings(con: sqlite3.Connection) -> dict:
     return out
 
 
+NUMBER_SETTINGS = {"objectif_epargne": (0, 100), "fonds_urgence_mois": (0, 120), "rendement_annuel": (-50, 50),
+                   "taux_retrait": (0, 50)}
+
+
+def setting_problem(key: str, value) -> str | None:
+    """Type et bornes de chaque réglage (validation côté serveur, quoi qu'envoie le navigateur ou une sauvegarde)."""
+    if key not in DEFAULT_SETTINGS:
+        return f"Réglage inconnu : {key}"
+    if key in NUMBER_SETTINGS:
+        lo, hi = NUMBER_SETTINGS[key]
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not lo <= value <= hi:
+            return f"Valeur hors bornes pour {key} ({lo} à {hi})."
+    elif key == "allocation_cible":
+        if (not isinstance(value, dict) or set(value) - set(ASSET_CLASSES)
+                or any(isinstance(v, bool) or not isinstance(v, (int, float)) or not 0 <= v <= 100 for v in value.values())):
+            return "Allocation cible invalide (classes connues, de 0 à 100 %)."
+    elif not isinstance(value, str) or len(value) > (40 if key == "prenom" else 300):
+        return f"Texte trop long ou invalide pour {key}."
+    return None
+
+
 def set_settings(con: sqlite3.Connection, updates: dict) -> dict:
     for key, value in updates.items():
-        if key not in DEFAULT_SETTINGS:
-            raise ValueError(f"Réglage inconnu : {key}")
+        problem = setting_problem(key, value)
+        if problem:
+            raise ValueError(problem)
         con.execute("INSERT INTO settings(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                     (key, json.dumps(value)))
     con.commit()
@@ -504,6 +526,13 @@ def data_origin(con: sqlite3.Connection) -> dict:
 BANK_SETTINGS = ("eb_app_id", "eb_redirect_url")     # réglés seulement par /api/banques/config
 
 
+def _restorable_setting(key: str, raw: str) -> bool:
+    try:
+        return setting_problem(key, json.loads(raw)) is None
+    except ValueError:
+        return False
+
+
 def _check_value(table: str, column: str, kind: str, value) -> None:
     kind = kind.upper()
     ok = (value is None or (kind.startswith("INTEGER") and isinstance(value, int))
@@ -525,7 +554,8 @@ def restore_all(con: sqlite3.Connection, data: dict) -> dict:
         if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
             raise ValueError(f"Sauvegarde abîmée : la table « {t} » est illisible. Rien n'a été modifié.")
         if t == "settings":
-            rows = [r for r in rows if r.get("key") in DEFAULT_SETTINGS and r.get("key") not in BANK_SETTINGS]
+            rows = [r for r in rows if r.get("key") in DEFAULT_SETTINGS and r.get("key") not in BANK_SETTINGS
+                    and isinstance(r.get("value"), str) and _restorable_setting(r["key"], r["value"])]
         plan[t] = rows
     bank = {k: v for k, v in get_settings(con).items() if k in BANK_SETTINGS}
     counts = {}

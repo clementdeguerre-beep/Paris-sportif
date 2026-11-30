@@ -27,9 +27,14 @@ bash <(curl -fsSL https://raw.githubusercontent.com/clementdeguerre-beep/Paris-s
 cd patrimoine
 python3 -m venv .venv
 source .venv/bin/activate
-pip install -e ".[dev]"
+pip install --require-hashes -r requirements.lock    # dépendances vérifiées par empreinte
+pip install --no-deps -e .
 patrimoine dashboard          # http://localhost:8502
 ```
+
+`requirements.lock` fige chaque dépendance et son empreinte (SHA-256) : un paquet modifié ou piégé est
+refusé à l'installation. Pour le régénérer : `uv pip compile pyproject.toml --universal --python-version 3.11
+--generate-hashes -o requirements.lock`.
 
 Au premier lancement, l'application demande de **choisir un code PIN** (voir « Verrouillage »),
 puis la page d'accueil propose de connecter une banque, d'importer un relevé ou de **découvrir
@@ -45,8 +50,8 @@ toute donnée sans déverrouillage, pas seulement l'écran.
   (123456, 111111, 121212, 123321, motifs du clavier, dates comme 150389…). Il n'est jamais
   enregistré : seule son empreinte argon2id (salée) l'est.
 - **Code de secours** (16 caractères), affiché une seule fois à la création : note-le sur papier ou
-  dans un gestionnaire de mots de passe. Il sert si tu oublies le PIN ou s'il est bloqué ; après
-  usage, un nouveau t'est donné.
+  dans un gestionnaire de mots de passe. Il sert si tu oublies le PIN ou s'il est bloqué. Il ne sert
+  qu'une fois : après usage, tu choisis un nouveau PIN et un nouveau code de secours t'est donné.
 - **Biométrie** (facultative) : empreinte ou visage reconnus par l'appareil (capteur du Chromebook,
   Windows Hello, Touch ID) ou ton téléphone (Face ID, empreinte), grâce aux clés d'accès du
   navigateur (WebAuthn). La donnée biométrique ne quitte jamais l'appareil : Patrimoine ne garde
@@ -59,7 +64,15 @@ toute donnée sans déverrouillage, pas seulement l'écran.
   quittes l'onglet (réglable : aussitôt, 1 min ou 5 min), au rechargement de la page et au
   redémarrage de l'application. Bouton « Verrouiller » dans la barre de gauche.
 - **Réglages → Verrouillage** : modifier le PIN, ajouter ou retirer un appareil biométrique,
-  choisir la méthode proposée en premier, obtenir un nouveau code de secours.
+  choisir la méthode proposée en premier, obtenir un nouveau code de secours, lire le **journal de
+  sécurité** (déverrouillages, codes ratés, blocages, exports…). Après des essais ratés, l'application
+  te prévient à l'ouverture suivante.
+- **Actions sensibles reconfirmées** : exporter ou restaurer une sauvegarde, tout effacer, changer la
+  connexion bancaire, ajouter ou retirer la biométrie, ou retarder le verrouillage redemandent le PIN
+  (ou la biométrie) s'il a été tapé il y a plus de 5 minutes. Quelqu'un qui trouve l'application
+  ouverte ne peut donc ni emporter tes données d'un clic, ni ajouter son propre téléphone.
+- **Verrouiller** ferme la session dans tous les onglets ouverts ; chaque verrouillage recharge la page,
+  si bien que rien de ce qui était affiché ne reste en mémoire.
 
 **Code PIN et code de secours perdus** : dans le Terminal Linux,
 
@@ -217,6 +230,7 @@ src/patrimoine/
   web/guard.py           garde de toutes les routes : verrou, anti-CSRF, taille des requêtes, en-têtes de sécurité
   web/verrou_api.py      routes du verrouillage (/api/verrou/…)
   web/static/            interface (HTML, CSS, JavaScript sans bibliothèque, graphiques SVG) ; verrou.js : écran de verrouillage
+requirements.lock        dépendances figées avec leurs empreintes (installation vérifiée)
 ```
 
 ## Prochaines étapes

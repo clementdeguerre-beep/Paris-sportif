@@ -75,7 +75,7 @@ function toBase64(buffer) {
 function debounce(fn, ms) { let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); }; }
 const toNumber = (v) => { if (v === "" || v === null || v === undefined) return null; const n = Number(String(v).replace(/\s/g, "").replace(",", ".")); return Number.isFinite(n) ? n : null; };
 
-async function api(path, { method = "GET", body } = {}) {
+async function api(path, { method = "GET", body } = {}, retried = false) {
   const opts = { method, headers: { ...Verrou.authHeader() }, cache: "no-store" };
   if (body !== undefined) { opts.headers["Content-Type"] = "application/json"; opts.body = JSON.stringify(body); }
   const res = await fetch(path, opts);
@@ -84,6 +84,12 @@ async function api(path, { method = "GET", body } = {}) {
   if (res.status === 401 && data && data.locked) {       // session expirée ou fermée : écran de verrouillage
     Verrou.expired();
     const err = new Error("Patrimoine est verrouillé.");
+    err.silent = true;
+    throw err;
+  }
+  if (res.status === 403 && data && data.confirm && !retried) {   // action sensible : PIN retapé, puis on recommence
+    if (await askConfirmation()) return api(path, { method, body }, true);
+    const err = new Error("Action annulée : code PIN non confirmé.");
     err.silent = true;
     throw err;
   }
@@ -1050,7 +1056,7 @@ function openBankAdd(link = null, paste = null) {
   // adresse de retour en https (ou ailleurs) : la banque s'ouvre dans un nouvel onglet, on colle l'adresse de retour ici
   const showPasteStep = (bankName, url) => {
     // quitter l'onglet pour la banque verrouille Patrimoine : après déverrouillage, cette étape revient d'elle-même
-    Verrou.setResume(async () => { state.bank = await api("/api/banques"); openBankAdd(link, { bank: bankName, url }); });
+    Verrou.setResume({ type: "banque-coller", linkId: link ? link.id : null, bank: bankName, url });
     dlg.addEventListener("close", () => { if (Verrou.isUnlocked()) Verrou.setResume(null); });
     $(".modal-body", dlg).innerHTML = `
       <ol class="steps">
@@ -1106,14 +1112,15 @@ async function openBankMap(linkId) {
 
 // ====================================================================== page : réglages
 async function renderSettings() {
-  const [settings, rules, lock, passkeys] = await Promise.all([api("/api/settings"), api("/api/rules"), api("/api/verrou"), api("/api/verrou/biometrie")]);
+  const [settings, rules, lock, passkeys, events] = await Promise.all([api("/api/settings"), api("/api/rules"), api("/api/verrou"),
+    api("/api/verrou/biometrie"), api("/api/verrou/journal")]);
   Verrou.setStatus(lock);
   const m = state.meta;
   const expenseCats = m.categories.filter((c) => c.kind === "depense");
   const target = settings.allocation_cible || {};
   main().innerHTML = `
   <header class="page-head"><div><div class="kicker">Personnalisation</div><h1>Réglages</h1></div></header>
-  ${securityCard(lock, passkeys)}
+  ${securityCard(lock, passkeys, events)}
   <section class="grid cols-2">
     <form class="card" data-form="profile">
       <div class="card-head"><h2>Profil et objectifs</h2></div>
@@ -1162,7 +1169,7 @@ async function renderSettings() {
   updateSums();
 }
 // ---------------------------------------------------------------- verrouillage (code PIN, biométrie)
-function securityCard(lock, passkeys) {
+function securityCard(lock, passkeys, events = []) {
   const idle = [1, 2, 5, 10, 15, 30].map((m) => [m, `${m} minute${m > 1 ? "s" : ""} sans activité`]);
   const background = [[0, "Verrouiller aussitôt"], [60, "Verrouiller après 1 minute"], [300, "Verrouiller après 5 minutes"]];
   const onLocalhost = location.hostname === "localhost";
@@ -1183,7 +1190,10 @@ function securityCard(lock, passkeys) {
       <button class="btn" data-action="recovery-new">${icon("repeat", 16)} Nouveau code de secours</button>
       <button class="btn" data-action="lock">${icon("lock", 16)} Verrouiller maintenant</button>
     </div>
-    <div class="hint">Le code PIN n'est jamais enregistré, seulement son empreinte (argon2id). 5 erreurs : blocage temporaire, de plus en plus long ; 10 erreurs : code de secours obligatoire. La biométrie passe par les clés d'accès de l'appareil (empreinte, visage, téléphone) : Patrimoine ne reçoit aucune donnée biométrique.${onLocalhost ? "" : " Elle fonctionne seulement à l'adresse http://localhost:8502."}</div>
+    ${lock.has_recovery ? "" : `<div class="note warn">${icon("alert")}<span>Aucun code de secours valable : sans lui, un code PIN oublié ou bloqué ne se récupère qu'en ligne de commande. Crée-en un.</span></div>`}
+    ${events.length ? `<details class="journal"><summary>Journal de sécurité <span class="muted">(${events.length} derniers événements)</span></summary>
+      <ul>${events.map((e) => `<li class="${/echec|bloque|desactive/.test(e.event) ? "bad" : ""}"><span class="num muted">${esc(new Date(e.at).toLocaleString("fr-FR", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }))}</span> ${esc(e.label)}${e.detail ? ` <span class="muted">· ${esc(e.detail)}</span>` : ""}</li>`).join("")}</ul></details>` : ""}
+    <div class="hint">Le code PIN n'est jamais enregistré, seulement son empreinte (argon2id). Les actions sensibles (export, restauration, effacement, connexion bancaire, biométrie, verrouillage plus tardif) redemandent le PIN au-delà de 5 minutes. 5 erreurs : blocage temporaire, de plus en plus long ; 10 erreurs : code de secours obligatoire. La biométrie passe par les clés d'accès de l'appareil (empreinte, visage, téléphone) : Patrimoine ne reçoit aucune donnée biométrique.${onLocalhost ? "" : " Elle fonctionne seulement à l'adresse http://localhost:8502."}</div>
   </section>`;
 }
 function pinModal({ title, steps, onDone }) {
@@ -1236,11 +1246,48 @@ function openRecoveryNew() {
     },
   });
 }
-async function exportBackup(el) {
+// confirmation d'une action sensible (export, restauration, effacement, banque, biométrie, verrou affaibli)
+let confirming = null;
+function askConfirmation() {
+  if (confirming) return confirming;
+  confirming = new Promise((resolve) => {
+    let done = false;
+    const dlg = pinModal({
+      title: "Confirme que c'est bien toi",
+      steps: [{ text: "Action sensible : retape ton code PIN. Il ne sera plus demandé pendant 5 minutes." }],
+      onDone: async ([pin], d) => {
+        try { await Verrou.call("/api/verrou/confirmer", { method: "POST", body: { pin } }); }
+        catch (err) { if (err.status === 401 && err.data.locked) { d.close(); Verrou.expired(); return; } throw err; }
+        done = true;
+        d.close();
+      },
+    });
+    if ((Verrou.status() || {}).passkeys && location.hostname === "localhost") {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "btn";
+      btn.innerHTML = `${icon("lock", 16)} Utiliser la biométrie`;
+      btn.addEventListener("click", async () => {
+        btn.disabled = true;
+        try { await Verrou.confirmBio(); done = true; dlg.close(); }
+        catch (err) { $(".pad-msg", dlg).textContent = err.message; $(".pad-msg", dlg).classList.add("bad"); }
+        finally { btn.disabled = false; }
+      });
+      $(".modal-body", dlg).append(btn);
+    }
+    dlg.addEventListener("close", () => { confirming = null; resolve(done); });
+  });
+  return confirming;
+}
+async function exportBackup(el, retried = false) {
   el.disabled = true;
   try {
     const res = await fetch("/api/export", { headers: Verrou.authHeader(), cache: "no-store" });
     if (res.status === 401) { Verrou.expired(); return; }
+    if (res.status === 403 && !retried) {
+      if (await askConfirmation()) { el.disabled = false; return exportBackup(el, true); }
+      return;
+    }
     if (!res.ok) throw new Error(`Erreur ${res.status}`);
     const blob = await res.blob();
     const name = (res.headers.get("content-disposition") || "").match(/filename="([^"]+)"/)?.[1] || "patrimoine-sauvegarde.json";
@@ -1760,12 +1807,22 @@ window.addEventListener("hashchange", route);
 // ====================================================================== démarrage
 (async function boot() {
   await Verrou.start({
-    onUnlock: async () => {
+    onUnlock: async (info = {}) => {
       try { await loadMeta(); } catch (err) {
         if (!err.silent) main().innerHTML = `<div class="card"><div class="note error">${icon("alert")}<span>Impossible de joindre l'application : ${esc(err.message)}</span></div></div>`;
         return;
       }
       await route();
+      if (info.failedAttempts) {
+        toast(`Attention : ${info.failedAttempts} essai${info.failedAttempts > 1 ? "s" : ""} raté${info.failedAttempts > 1 ? "s" : ""} depuis ta dernière ouverture. Détail dans Réglages → Verrouillage.`, "error");
+      }
+    },
+    onResume: async (data) => {
+      if (data && data.type === "banque-coller" && /^https:\/\//.test(String(data.url || ""))) {
+        state.bank = await api("/api/banques");
+        const link = state.bank.links.find((l) => l.id === data.linkId) || null;
+        openBankAdd(link, { bank: String(data.bank || "ta banque"), url: String(data.url) });
+      }
     },
     onLock: clearApp,
   });
