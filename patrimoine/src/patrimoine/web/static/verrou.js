@@ -27,11 +27,12 @@ const Verrou = (() => {
 
   // ---------------------------------------------------------------- icônes
   const SVG = {
-    mark: '<path d="M3 17l6-6 4 4 8-8"/><path d="M14 7h7v7"/>',
     finger: '<path d="M7.5 4.8A8 8 0 0 1 20 11.5"/><path d="M4 11.5a8 8 0 0 1 1.3-4.4"/><path d="M12 11.5v1.5a10 10 0 0 1-2 6"/><path d="M8 11.5a4 4 0 0 1 8 0v1a14 14 0 0 1-1 5.3"/><path d="M4.8 15.8A12 12 0 0 0 5 14v-2.5"/><path d="M17.8 19a18 18 0 0 0 .6-2.5"/><path d="M7.6 20.2a14 14 0 0 0 1-2"/>',
     back: '<path d="M21 6H9l-6 6 6 6h12a1 1 0 0 0 1-1V7a1 1 0 0 0-1-1z"/><path d="M17 10l-4 4M13 10l4 4"/>',
     key: '<circle cx="8" cy="15" r="4"/><path d="M10.8 12.2L20 3M16 7l3 3M14 9l2 2"/>',
   };
+  // logo : cairn de trois galets, en couleurs (pas un pictogramme au trait)
+  const MARK = '<svg width="38" height="38" viewBox="0 0 64 64" aria-hidden="true"><g transform="translate(0 -4)"><path d="M12 50C12 43.5 21 41 32 41C44 41 53 43.5 53 49.5C53 55 44 57 31 57C19 57 12 55.5 12 50Z" fill="#5B3FD0"></path><path transform="translate(0 -0.8)" d="M14.5 35.5C14 30.5 21 28.5 29.5 28.5C38 28.5 44 30.5 44 34.5C44 39 37.5 40.5 29 40.5C20.5 40.5 15 39.5 14.5 35.5Z" fill="#8B6CF2"></path><path transform="translate(0 -2)" d="M25 23C25 19 29.5 17 35 17C40.5 17 45 18.8 45 22.5C45 26.5 40.5 28 35 28C29 28 25 26.5 25 23Z" fill="#C4B5FD"></path></g></svg>';
   const svg = (name, size = 22) => `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${SVG[name]}</svg>`;
 
   const NOTE = "patrimoine-verrou";
@@ -171,7 +172,7 @@ const Verrou = (() => {
     activePad = null;
     const r = root();
     r.innerHTML = `<div class="verrou-box" role="dialog" aria-modal="true" aria-labelledby="verrou-titre">
-      <div class="verrou-mark" aria-hidden="true">${svg("mark", 22)}</div>
+      <div class="verrou-mark" aria-hidden="true">${MARK}</div>
       <h1 id="verrou-titre">${escv(title)}</h1>
       ${text ? `<p class="verrou-sub">${text}</p>` : ""}
       <div class="verrou-body">${body}</div>

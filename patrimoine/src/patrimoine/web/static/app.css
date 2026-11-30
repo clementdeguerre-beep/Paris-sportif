@@ -69,8 +69,8 @@ button, input, select, textarea { font: inherit; color: inherit; }
   display: flex; flex-direction: column; gap: 26px; position: sticky; top: 0; height: 100vh; overflow-y: auto;
 }
 .brand { display: flex; align-items: center; gap: 11px; color: var(--text); text-decoration: none !important; padding: 0 6px; }
-.brand-mark { width: 34px; height: 34px; border-radius: 10px; background: var(--accent); display: grid; place-items: center; color: var(--accent-ink); }
-.brand span { font-family: "Space Grotesk", "Inter", sans-serif; font-weight: 700; font-size: 19px; letter-spacing: -0.02em; }
+.brand-mark { width: 34px; height: 34px; border-radius: 10px; background: linear-gradient(160deg, #231B3E 0%, #17112A 100%); border: 1px solid var(--border); box-sizing: border-box; display: grid; place-items: center; }
+.brand-name { font-family: "Space Grotesk", "Inter", sans-serif; font-weight: 600; font-size: 20px; letter-spacing: -0.01em; }
 .nav { display: flex; flex-direction: column; gap: 3px; }
 .nav a {
   display: flex; align-items: center; gap: 12px; min-height: 44px; padding: 0 14px; border-radius: 12px;
@@ -368,7 +368,7 @@ body.verrouille .app, body.verrouille #modal-root, body.verrouille #toast, body.
 }
 .verrou[hidden] { display: none; }
 .verrou-box { width: min(392px, 100%); display: flex; flex-direction: column; align-items: center; gap: 12px; text-align: center; }
-.verrou-mark { width: 46px; height: 46px; border-radius: 14px; background: var(--accent); color: var(--accent-ink); display: grid; place-items: center; box-shadow: 0 10px 30px rgba(167, 139, 250, 0.25); }
+.verrou-mark { width: 56px; height: 56px; border-radius: 16px; background: linear-gradient(160deg, #231B3E 0%, #120E21 100%); border: 1px solid var(--border); box-sizing: border-box; display: grid; place-items: center; box-shadow: 0 10px 30px rgba(167, 139, 250, 0.18); }
 .verrou-box h1 { margin: 6px 0 0; font-family: "Space Grotesk", "Inter", sans-serif; font-size: 25px; letter-spacing: -0.02em; line-height: 1.2; }
 .verrou-sub { margin: 0; color: var(--muted-2); line-height: 1.55; max-width: 36ch; }
 .verrou-body { width: 100%; display: flex; flex-direction: column; align-items: center; gap: 14px; margin-top: 6px; }
