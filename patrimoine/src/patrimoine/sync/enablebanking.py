@@ -57,7 +57,17 @@ APP_ID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-
 
 
 class BankError(Exception):
-    """Erreur affichée telle quelle à l'utilisateur."""
+    """Erreur affichée telle quelle à l'utilisateur ; status et detail gardent la réponse d'Enable Banking."""
+
+    def __init__(self, message: str, status: int | None = None, detail: str = ""):
+        super().__init__(message)
+        self.status = status
+        self.detail = detail
+
+    @property
+    def wrong_period(self) -> bool:
+        """La banque refuse la période d'historique demandée (trop longue, date de fin manquante…)."""
+        return self.status in (400, 422) and "period" in (self.detail or "").lower()
 
 
 def default_redirect() -> str:
@@ -99,7 +109,7 @@ class Client:
             raise BankError(f"Enable Banking injoignable ({exc.__class__.__name__}) : vérifie la connexion "
                             "internet et réessaie.") from exc
         if r.status_code >= 400:
-            raise BankError(error_message(r.status_code, r, self.app_id))
+            raise BankError(error_message(r.status_code, r, self.app_id), r.status_code, response_detail(r))
         if not r.content:
             return {}
         return r.json()
@@ -125,17 +135,26 @@ class Client:
     def balances(self, uid: str) -> list[dict]:
         return self.request("GET", f"/accounts/{uid}/balances").get("balances", [])
 
-    def transactions(self, uid: str, date_from: str) -> list[dict]:
+    def transactions(self, uid: str, date_from: str, date_to: str | None = None) -> list[dict]:
         out: list[dict] = []
-        params: dict = {"date_from": date_from}
+        base = {"date_from": date_from} | ({"date_to": date_to} if date_to else {})
+        params: dict = dict(base)
         for _ in range(100):                         # garde-fou contre une pagination sans fin
             page = self.request("GET", f"/accounts/{uid}/transactions", params=params)
             out += page.get("transactions") or []
             key = page.get("continuation_key")
             if not key:
                 break
-            params = {"date_from": date_from, "continuation_key": key}
+            params = base | {"continuation_key": key}
         return out
+
+
+def response_detail(response) -> str:
+    try:
+        data = response.json()
+        return str(data.get("message") or data.get("detail") or data.get("error") or "")
+    except ValueError:
+        return (response.text or "")[:200]
 
 
 def error_message(status: int, response, app_id: str = "") -> str:
@@ -393,6 +412,26 @@ def drop_overlap(con: sqlite3.Connection, account_id: int, rows: list[Row]) -> l
     return out
 
 
+def fetch_transactions(client: Client, uid: str, since: date, today: date) -> list[dict]:
+    """Opérations depuis `since` ; si la banque refuse la période (La Banque Postale accepte moins d'un an
+    d'historique), on réessaie avec une date de fin, puis avec des périodes plus courtes."""
+    attempts = [(since, None), (since, today)]
+    for days in (180, 89, 30):
+        start = today - timedelta(days=days)
+        if start > since:
+            attempts.append((start, today))
+    last_error: BankError | None = None
+    for start, end in attempts:
+        try:
+            return client.transactions(uid, start.isoformat(), end.isoformat() if end else None)
+        except BankError as exc:
+            if not exc.wrong_period:
+                raise
+            last_error = exc
+    raise BankError("La banque refuse toutes les périodes d'historique demandées (jusqu'à 30 jours). "
+                    f"Réessaie plus tard ou reconnecte-la. Réponse : {last_error.detail if last_error else ''}")
+
+
 def sync_account(con: sqlite3.Connection, client: Client, ba: sqlite3.Row, today: date) -> dict:
     account_id = ba["account_id"]
     if ba["last_sync"]:
@@ -400,9 +439,17 @@ def sync_account(con: sqlite3.Connection, client: Client, ba: sqlite3.Row, today
     else:
         last = con.execute("SELECT MAX(date) FROM transactions WHERE account_id = ?", (account_id,)).fetchone()[0]
         since = date.fromisoformat(last) - timedelta(days=3) if last else today - timedelta(days=FIRST_SYNC_DAYS)
-    rows = [r for r in (to_row(t) for t in client.transactions(ba["uid"], since.isoformat())) if r]
-    rows = drop_overlap(con, account_id, rows)
+    # le solde d'abord : même si l'historique pose problème, le patrimoine reste juste
     balance = pick_balance(client.balances(ba["uid"]), today)
+    try:
+        transactions = fetch_transactions(client, ba["uid"], since, today)
+    except BankError:
+        if balance:
+            store.set_balance(con, account_id, balance[0], balance[1])
+            con.commit()
+        raise
+    rows = [r for r in (to_row(t) for t in transactions) if r]
+    rows = drop_overlap(con, account_id, rows)
     if rows:
         stats = store.import_rows(con, account_id, rows, filename=f"Synchronisation {ba['aspsp_name']}",
                                   fmt="Enable Banking", balance_cents=balance[0] if balance else None,

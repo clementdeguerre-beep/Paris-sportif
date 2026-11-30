@@ -281,3 +281,54 @@ def test_app_id_must_look_like_an_application(con, keypair):
     with pytest.raises(eb.BankError, match="clemenccy6.*n'est pas un identifiant"):
         eb.save_credentials(con, "clemenccy6", keypair[0], "")
     assert not eb.configured(con)
+
+
+def test_bank_refusing_long_history_gets_shorter_period(con, keypair):
+    """La Banque Postale : « Wrong transactions period requested » au-delà d'environ 90 jours."""
+    calls = []
+
+    def handler(request):
+        p = request.url.path
+        if p == "/accounts/lbp/balances":
+            return httpx.Response(200, json={"balances": [{"balance_type": "CLBD", "balance_amount": {"amount": "845.10"}}]})
+        if p == "/accounts/lbp/transactions":
+            q = dict(request.url.params)
+            calls.append(q)
+            start = date.fromisoformat(q["date_from"])
+            if (TODAY - start).days > 90 or "date_to" not in q:
+                return httpx.Response(422, json={"message": "Wrong transactions period requested"})
+            return httpx.Response(200, json={"transactions": [
+                {"entry_reference": "L1", "status": "BOOK", "credit_debit_indicator": "DBIT", "booking_date": "2026-11-20",
+                 "transaction_amount": {"amount": "41.00", "currency": "EUR"}, "remittance_information": ["CB LIDL"]}]})
+        return httpx.Response(404, json={"message": "?"})
+
+    c = eb.Client(APP, keypair[0], http=httpx.Client(transport=httpx.MockTransport(handler)))
+    acc = store.create_account(con, "CCP", "La Banque Postale", "courant", None, on=TODAY)
+    con.execute("INSERT INTO bank_links(id, aspsp_name, aspsp_country, session_id, status, created_at) "
+                "VALUES (1, 'La Banque Postale', 'FR', 's', 'erreur', '2026-11-29')")
+    con.execute("INSERT INTO bank_accounts(uid, link_id, account_id, name, created_at) VALUES ('lbp', 1, ?, 'CCP', '2026-11-29')",
+                (acc,))
+    con.commit()
+    result = eb.sync(con, c, today=TODAY)
+    assert result["errors"] == [] and result["added"] == 1
+    assert [len(q) for q in calls] == [1, 2, 2, 2]            # sans fin, avec fin, 180 jours, 89 jours
+    assert calls[-1]["date_from"] == "2026-09-01"
+    assert store.get_account(con, acc)["balance_cents"] == 84510
+    assert con.execute("SELECT status FROM bank_links").fetchone()[0] == "actif"
+
+
+def test_balance_is_kept_when_history_fails(con, keypair):
+    def handler(request):
+        if request.url.path.endswith("/balances"):
+            return httpx.Response(200, json={"balances": [{"balance_type": "ITBD", "balance_amount": {"amount": "12.00"}}]})
+        return httpx.Response(422, json={"message": "Wrong transactions period requested"})
+    c = eb.Client(APP, keypair[0], http=httpx.Client(transport=httpx.MockTransport(handler)))
+    acc = store.create_account(con, "CCP", "", "courant", None, on=TODAY)
+    con.execute("INSERT INTO bank_links(id, aspsp_name, aspsp_country, session_id, status, created_at) "
+                "VALUES (1, 'Banque', 'FR', 's', 'actif', '2026-11-29')")
+    con.execute("INSERT INTO bank_accounts(uid, link_id, account_id, name, created_at) VALUES ('x', 1, ?, 'CCP', '2026-11-29')",
+                (acc,))
+    con.commit()
+    result = eb.sync(con, c, today=TODAY)
+    assert result["errors"] and "toutes les périodes" in result["errors"][0]["error"]
+    assert store.get_account(con, acc)["balance_cents"] == 1200 and store.get_account(con, acc)["balance_known"] == 1
