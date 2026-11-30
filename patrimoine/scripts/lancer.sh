@@ -32,6 +32,14 @@ running() {
   fi
 }
 
+# icône du lanceur : si le raccourci pointe encore vers l'ancienne image, on le met à jour
+# (ChromeOS ne relit l'icône que lorsque le fichier .desktop change)
+DESKTOP="$HOME/.local/share/applications/patrimoine.desktop"
+ICON="$PWD/src/patrimoine/web/static/logo-cairn.png"
+if [ -f "$DESKTOP" ] && [ -f "$ICON" ] && ! grep -qxF "Icon=$ICON" "$DESKTOP"; then
+  sed -i "s|^Icon=.*|Icon=$ICON|" "$DESKTOP"
+fi
+
 if ! running; then
   mkdir -p logs
   # Une ancienne version tourne peut-être encore : on l'arrête, on attend que le port se libère,

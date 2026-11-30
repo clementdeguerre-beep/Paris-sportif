@@ -4,7 +4,9 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Patrimoine</title>
-  <link rel="icon" href="/static/icone.svg" type="image/svg+xml">
+  <!-- adresse versionnée : le navigateur ne garde pas l'ancienne icône d'onglet en mémoire -->
+  <link rel="icon" href="/static/icone.svg?v=__VERSION__" type="image/svg+xml">
+  <link rel="alternate icon" href="/static/icone.png?v=__VERSION__" type="image/png">
   <link rel="stylesheet" href="/static/app.css?v=__VERSION__">
 </head>
 <body class="verrouille">

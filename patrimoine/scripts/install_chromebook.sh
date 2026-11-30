@@ -58,7 +58,7 @@ Type=Application
 Name=Patrimoine
 Comment=Tableau de bord de finances personnelles : comptes, dépenses, budgets, placements
 Exec=$DEST/patrimoine/scripts/lancer.sh
-Icon=$DEST/patrimoine/src/patrimoine/web/static/icone.png
+Icon=$DEST/patrimoine/src/patrimoine/web/static/logo-cairn.png
 Terminal=false
 Categories=Office;Finance;
 DESKTOP

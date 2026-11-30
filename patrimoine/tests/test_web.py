@@ -10,6 +10,9 @@ def b64(name):
 def test_index_and_health(client):
     r = client.get("/")
     assert r.status_code == 200 and "Patrimoine" in r.text and "__VERSION__" not in r.text
+    assert "/static/icone.svg?v=" in r.text                 # icône d'onglet versionnée (pas d'ancienne icône en cache)
+    assert client.get("/static/icone.svg").headers["content-type"].startswith("image/svg")
+    assert client.get("/static/logo-cairn.png").headers["content-type"] == "image/png"
     assert client.get("/api/health").json()["ok"] is True
     assert client.get("/static/app.js").status_code == 200
     assert client.get("/static/fonts/inter.woff2").status_code == 200
