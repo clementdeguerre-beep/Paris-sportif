@@ -1537,7 +1537,7 @@ const ACTIONS = {
   demo: async () => {
     const has = state.meta.counts.transactions > 0;
     if (has && !(await confirmBox("Les données de démo <b>remplacent toutes tes données</b> (comptes, opérations, placements, objectifs). Exporte une sauvegarde avant si besoin.", { title: "Charger la démo", ok: "Remplacer par la démo", danger: true, typed: "DEMO" }))) return;
-    const r = await api("/api/demo", { method: "POST" });
+    const r = await api("/api/demo", { method: "POST", body: { confirm: has ? "DEMO" : "" } });
     toast(`Démo chargée : ${NF0.format(r.transactions)} opérations sur ${r.accounts} comptes`);
     state.month = null; location.hash = "#/apercu"; await refresh();
   },

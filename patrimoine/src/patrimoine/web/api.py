@@ -22,6 +22,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from patrimoine import __version__, analytics, config, db, demo, store
 from patrimoine import categories as cats
@@ -83,6 +84,39 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(title="Patrimoine", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
 app.mount("/static", StaticFiles(directory=STATIC), name="static")
+
+# --------------------------------------------------------------------------- protections du serveur local
+# Un site malveillant ouvert dans le même navigateur ne doit ni lire ni modifier les données :
+# - noms d'hôte autorisés : bloque le « DNS rebinding » (un domaine qui pointe soudain vers 127.0.0.1) ;
+# - requêtes de modification acceptées seulement depuis l'application elle-même (anti-CSRF) ;
+# - en-têtes de sécurité : scripts de l'application seulement, aucune connexion vers l'extérieur,
+#   pas d'affichage dans un cadre, pas de mise en cache des réponses de l'API.
+ALLOWED_HOSTS = ["localhost", "127.0.0.1", "penguin.linux.test"]
+CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+       "font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; "
+       "frame-ancestors 'none'")
+
+
+@app.middleware("http")
+async def same_origin_and_headers(request: Request, call_next):
+    if request.method not in ("GET", "HEAD", "OPTIONS"):
+        host = request.headers.get("host", "")
+        origin = request.headers.get("origin")
+        if (request.headers.get("sec-fetch-site") == "cross-site"
+                or (origin and origin not in (f"http://{host}", f"https://{host}"))):
+            return JSONResponse({"detail": "Requête refusée : elle ne vient pas de l'application Patrimoine."},
+                                status_code=403)
+    response = await call_next(request)
+    response.headers["Content-Security-Policy"] = CSP
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    if request.url.path.startswith("/api/"):
+        response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=ALLOWED_HOSTS)
 
 
 def get_con():
@@ -473,8 +507,15 @@ def restore(body: dict[str, Any], con=Depends(get_con)) -> dict:
         raise bad(exc) from exc
 
 
+class DemoIn(BaseModel):
+    confirm: str = ""
+
+
 @app.post("/api/demo")
-def load_demo(con=Depends(get_con)) -> dict:
+def load_demo(body: DemoIn, con=Depends(get_con)) -> dict:
+    """La démo remplace toutes les données : confirmation obligatoire dès qu'il y a des données réelles."""
+    if store.data_origin(con)["real"] and body.confirm != "DEMO":
+        raise HTTPException(400, "Des données réelles existent : la démo les remplacerait. Confirmation manquante.")
     return demo.load_demo(con)
 
 

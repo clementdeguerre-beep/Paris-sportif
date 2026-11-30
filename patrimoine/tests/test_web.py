@@ -58,7 +58,7 @@ def test_edit_transaction_and_rule(client):
 
 
 def test_demo_pages_and_backup_roundtrip(client):
-    assert client.post("/api/demo").json()["transactions"] > 500
+    assert client.post("/api/demo", json={}).json()["transactions"] > 500
     for page in ("overview", "spending", "investments", "goals", "accounts", "settings", "rules"):
         assert client.get(f"/api/{page}").status_code == 200, page
     backup = client.get("/api/export")

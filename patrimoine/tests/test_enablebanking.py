@@ -198,7 +198,7 @@ def test_api_endpoints(monkeypatch, keypair, fake, home):
     original = eb.client_for
     monkeypatch.setattr(eb, "client_for",
                         lambda con, http=None: original(con, http=httpx.Client(transport=httpx.MockTransport(fake))))
-    with TestClient(app) as c:
+    with TestClient(app, base_url="http://localhost:8502") as c:
         assert c.get("/api/banques").json()["configured"] is False
         r = c.post("/api/banques/config", json={"app_id": APP, "private_key": keypair[0]}).json()
         assert r["ok"] and r["application"]["name"] == "Patrimoine perso"
@@ -238,17 +238,17 @@ def test_wipe_and_demo_clear_keep_bank_config(monkeypatch, keypair, fake, home):
     original = eb.client_for
     monkeypatch.setattr(eb, "client_for",
                         lambda con, http=None: original(con, http=httpx.Client(transport=httpx.MockTransport(fake))))
-    with TestClient(app) as c:
+    with TestClient(app, base_url="http://localhost:8502") as c:
         c.put("/api/settings", json={"prenom": "Alex"})
         assert c.post("/api/banques/config", json={"app_id": APP, "private_key": keypair[0]}).json()["ok"]
-        c.post("/api/demo")
+        c.post("/api/demo", json={})
         meta = c.get("/api/meta").json()
         assert meta["origin"] == {"demo": True, "real": False} and meta["bank"]["configured"] is True
         assert c.post("/api/demo/effacer").json()["ok"]
         meta = c.get("/api/meta").json()
         assert meta["counts"]["accounts"] == 0 and meta["settings"]["prenom"] == "Alex"
         assert meta["bank"]["configured"] is True                     # la connexion reste configurée
-        c.post("/api/demo")
+        c.post("/api/demo", json={})
         c.post("/api/accounts", json={"name": "Vrai compte", "type": "courant", "balance": 10})
         c.post("/api/import/commit", json={"filename": "b.csv", "content": __import__("base64").b64encode(
             fixture_bytes("boursorama.csv")).decode(), "new_account": {"name": "Bourso"}})

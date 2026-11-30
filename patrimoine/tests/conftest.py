@@ -40,5 +40,5 @@ def demo_con(con):
 def client(home):
     from fastapi.testclient import TestClient
     from patrimoine.web.api import app
-    with TestClient(app) as c:
+    with TestClient(app, base_url="http://localhost:8502") as c:
         yield c
