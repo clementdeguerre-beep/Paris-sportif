@@ -1004,7 +1004,11 @@ function openBankAdd(link = null) {
   const load = async () => {
     listBox.innerHTML = '<div class="loading">Chargement des banques…</div>';
     try { banks = (await api(`/api/banques/aspsps?country=${country.value}`)).filter((b) => b.personal); draw(); }
-    catch (err) { listBox.innerHTML = `<div class="note error">${icon("alert")}<span>${esc(err.message)}</span></div>`; }
+    catch (err) {
+      listBox.innerHTML = `<div class="note error">${icon("alert")}<span>${esc(err.message)}</span></div>
+        <div><button type="button" class="btn small" data-review>${icon("sliders", 15)} Revoir la configuration</button></div>`;
+      $("[data-review]", listBox).addEventListener("click", () => { dlg.close(); openBankSetup(); });
+    }
   };
   country.addEventListener("change", load);
   q.addEventListener("input", draw);

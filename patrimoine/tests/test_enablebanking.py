@@ -263,3 +263,11 @@ def test_https_redirect_declared_is_adopted(con, keypair):
     assert eb.overview(con)["auto_return"] is False                 # la banque ne peut pas revenir seule : on colle
     assert eb.check_application({"active": True, "redirect_urls": [adopted]}, eb.redirect_url(con)) == []
     assert eb.adopt_redirect(con, {"redirect_urls": ["https://exemple.fr/autre"]}) is None
+
+
+def test_unknown_application_is_explained(keypair):
+    def handler(request):
+        return httpx.Response(403, json={"message": "Application does not exist"})
+    c = eb.Client("mauvais-id", keypair[0], http=httpx.Client(transport=httpx.MockTransport(handler)))
+    with pytest.raises(eb.BankError, match="ne connaît pas l'application « mauvais-id »"):
+        c.aspsps("FR")

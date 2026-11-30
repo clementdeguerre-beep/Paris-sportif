@@ -95,7 +95,7 @@ class Client:
             raise BankError(f"Enable Banking injoignable ({exc.__class__.__name__}) : vérifie la connexion "
                             "internet et réessaie.") from exc
         if r.status_code >= 400:
-            raise BankError(error_message(r.status_code, r))
+            raise BankError(error_message(r.status_code, r, self.app_id))
         if not r.content:
             return {}
         return r.json()
@@ -134,7 +134,7 @@ class Client:
         return out
 
 
-def error_message(status: int, response) -> str:
+def error_message(status: int, response, app_id: str = "") -> str:
     detail = ""
     try:
         data = response.json()
@@ -143,6 +143,10 @@ def error_message(status: int, response) -> str:
             detail = str(detail)
     except ValueError:
         detail = (response.text or "")[:200]
+    if "application" in str(detail).lower() and "not exist" in str(detail).lower():
+        return (f"Enable Banking ne connaît pas l'application « {app_id} ». Vérifie l'identifiant dans la "
+                "configuration : il doit être exactement celui affiché dans le panneau Enable Banking, entre "
+                "parenthèses après le nom de l'application, et le fichier .pem déposé doit porter ce même nom.")
     if status == 401:
         return ("Enable Banking refuse l'identification : l'identifiant de l'application et la clé privée (.pem) "
                 "ne correspondent pas, ou l'application n'est pas encore activée (« Activate by linking accounts » "
