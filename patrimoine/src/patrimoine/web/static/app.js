@@ -170,10 +170,14 @@ function renderNav() {
   $("#nav").innerHTML = PAGES.map((p) => `<a href="#/${p.id}" title="${p.label}" aria-label="${p.label}" ${p.id === state.page ? 'aria-current="page"' : ""}>${icon(p.icon)}<span class="label">${p.label}</span></a>`).join("");
   const m = state.meta;
   const last = relTime(m?.last_import);
-  $("#sync-card").innerHTML = `
-    <div class="sync-line"><span class="dot ${last ? "" : "off"}"></span>${last ? `Dernier import ${esc(last)}` : "Aucun relevé importé"}</div>
-    <small>${m ? `${m.counts.accounts} compte${m.counts.accounts > 1 ? "s" : ""} · ${NF0.format(m.counts.transactions)} opérations` : ""}</small>
-    <button class="btn small" data-action="import">${icon("upload", 16)} Importer un relevé</button>`;
+  const bank = m?.bank;
+  $("#sync-card").innerHTML = bank?.links ? `
+    <div class="sync-line"><span class="dot"></span>${bank.links} banque${bank.links > 1 ? "s" : ""} connectée${bank.links > 1 ? "s" : ""}</div>
+    <small>${bank.last_sync ? `Synchronisé ${esc(relTime(bank.last_sync))}` : "Pas encore synchronisé"} · ${NF0.format(m.counts.transactions)} opérations</small>
+    <button class="btn small" data-action="bank-sync">${icon("repeat", 16)} Synchroniser</button>` : `
+    <div class="sync-line"><span class="dot off"></span>Aucune banque connectée</div>
+    <small>${m ? `${m.counts.accounts} compte${m.counts.accounts > 1 ? "s" : ""} · ${NF0.format(m.counts.transactions)} opérations${last ? ` · dernier import ${esc(last)}` : ""}` : ""}</small>
+    <button class="btn small primary" data-action="connect">${icon("link", 16)} Connecter une banque</button>`;
   $("#privacy").innerHTML = `${icon("lock", 16)}<span>Données stockées sur cet ordinateur uniquement.</span>`;
 }
 
@@ -470,6 +474,16 @@ function deltaText(c) {
   if (Math.abs(c.delta_pct) < 0.01) return "stable";
   return `${icon(c.delta > 0 ? "arrow-up" : "arrow-down", 12)}${esc(signedPct(c.delta_pct))}`;
 }
+function bankButton(label = "Connecter une banque") {
+  return state.meta?.bank?.links
+    ? `<button class="btn primary" data-action="bank-sync">${icon("repeat")} Synchroniser</button>`
+    : `<button class="btn primary" data-action="connect">${icon("link")} ${label}</button>`;
+}
+function demoBanner() {
+  const o = state.meta?.origin;
+  if (!o?.demo || o.real) return "";
+  return `<div class="note warn">${icon("info")}<span>Tu regardes des <b>données de démonstration</b>. Efface-les avant de connecter tes vrais comptes, pour ne pas les mélanger. <button class="link-btn" data-action="demo-clear">Effacer la démo</button></span></div>`;
+}
 function amountCell(v) { return `<span class="${v > 0 ? "amount-pos" : ""}">${esc(eur(v, { sign: v > 0, cents: true }))}</span>`; }
 function txRow(t) {
   return `<div class="list-row">
@@ -511,8 +525,9 @@ async function renderOverview() {
   main().innerHTML = `
   <header class="page-head">
     <div><div class="kicker">${esc(cap(new Date().toLocaleDateString("fr-FR", { weekday: "long", day: "numeric", month: "long", year: "numeric" })))}</div><h1>${greeting()}</h1></div>
-    <div class="actions">${monthSwitch(d.month)}<button class="btn primary" data-action="import">${icon("upload")} Importer un relevé</button></div>
+    <div class="actions">${monthSwitch(d.month)}${bankButton()}</div>
   </header>
+  ${demoBanner()}
   ${d.accounts.unknown_balance.length ? `<div class="note warn">${icon("alert")}<span>Solde à renseigner pour ${esc(d.accounts.unknown_balance.join(", "))} : sans lui, le patrimoine est faux. <button class="link-btn" data-action="goto" data-href="#/comptes">Renseigner</button></span></div>` : ""}
   <section class="row">
     <div class="card wide">
@@ -601,14 +616,14 @@ async function renderOverview() {
 function welcome() {
   return `<header class="page-head"><div><div class="kicker">Bienvenue</div><h1>${greeting()}</h1></div></header>
   ${emptyCard("Ton tableau de bord financier, sur ton ordinateur",
-    "Importe le relevé CSV de ton compte courant : les opérations sont classées toutes seules (courses, restaurants, abonnements, paris sportifs…), ton patrimoine et tes budgets se calculent. Rien n'est envoyé sur internet.",
-    `<button class="btn primary" data-action="import">${icon("upload")} Importer un relevé</button>
+    "Connecte tes banques (La Banque Postale, Crédit Agricole, Revolut…) : les opérations et les soldes arrivent tout seuls, en lecture seule, et sont classés automatiquement (courses, restaurants, abonnements, paris sportifs…). Tout est enregistré sur cet ordinateur.",
+    `<button class="btn primary" data-action="connect">${icon("link")} Connecter ma banque</button>
      <button class="btn" data-action="demo">${icon("sparkle")} Découvrir avec des données de démo</button>
-     <button class="btn ghost" data-action="new-account">${icon("plus")} Ajouter un compte à la main</button>`)}
+     <button class="btn ghost" data-action="import">${icon("upload")} Importer un relevé à la place</button>`)}
   <section class="grid cols-3">
-    <div class="card"><div class="eyebrow">1 · Exporter</div><p class="muted">Dans l'espace client de ta banque, ouvre la liste des opérations, puis « Exporter » ou « Télécharger » au format CSV.</p></div>
-    <div class="card"><div class="eyebrow">2 · Importer</div><p class="muted">Dépose le fichier ici. Le format est reconnu tout seul ; les opérations déjà importées sont ignorées.</p></div>
-    <div class="card"><div class="eyebrow">3 · Compléter</div><p class="muted">Ajoute livrets, PEA, assurance-vie et crypto (valeur ou lignes), puis tes budgets et objectifs.</p></div>
+    <div class="card"><div class="eyebrow">1 · Créer l'accès</div><p class="muted">Un compte gratuit chez Enable Banking, l'intermédiaire agréé qui lit tes comptes en lecture seule. Une dizaine de minutes, une seule fois.</p></div>
+    <div class="card"><div class="eyebrow">2 · Connecter chaque banque</div><p class="muted">Tu choisis ta banque, tu valides sur son site ou dans son application, et tu choisis où ranger chaque compte.</p></div>
+    <div class="card"><div class="eyebrow">3 · Compléter</div><p class="muted">Ajoute PEA, assurance-vie et crypto (valeur ou lignes), puis tes budgets et objectifs. La suite se met à jour toute seule.</p></div>
   </section>`;
 }
 
@@ -622,7 +637,7 @@ async function renderSpending() {
   main().innerHTML = `
   <header class="page-head">
     <div><div class="kicker">${esc(cap(monthLabel(d.month.id)))}${d.month.in_progress ? " · en cours" : ""}</div><h1>Dépenses</h1></div>
-    <div class="actions">${monthSwitch(d.month)}<button class="btn" data-action="new-tx">${icon("plus")} Opération</button><button class="btn primary" data-action="import">${icon("upload")} Importer</button></div>
+    <div class="actions">${monthSwitch(d.month)}<button class="btn" data-action="new-tx">${icon("plus")} Opération</button>${bankButton()}</div>
   </header>
   <section class="grid cols-kpi" style="grid-template-columns:repeat(auto-fit,minmax(170px,1fr))">
     <div class="card kpi"><div class="label">Revenus</div><div class="value">${esc(eur(s.income))}</div></div>
@@ -839,8 +854,9 @@ async function renderAccounts() {
   main().innerHTML = `
   <header class="page-head">
     <div><div class="kicker">Patrimoine net ${esc(eur(d.net_worth))}</div><h1>Comptes</h1></div>
-    <div class="actions"><button class="btn" data-action="new-account">${icon("plus")} Compte</button><button class="btn primary" data-action="import">${icon("upload")} Importer un relevé</button></div>
+    <div class="actions"><button class="btn ghost" data-action="import">${icon("upload")} Importer un relevé</button><button class="btn" data-action="new-account">${icon("plus")} Compte à la main</button><button class="btn primary" data-action="connect">${icon("link")} ${bank.configured ? "Ajouter une banque" : "Connecter une banque"}</button></div>
   </header>
+  ${demoBanner()}
   ${bankCard(bank)}
   ${d.accounts.length ? `<section class="card"><div class="table-wrap"><table class="table accounts-table">
     <colgroup><col style="width:30%"><col style="width:14%"><col style="width:20%"><col style="width:18%"><col></colgroup>
@@ -907,15 +923,17 @@ function openBankSetup() {
     body: `
       <div class="note">${icon("info")}<span>Enable Banking est un agrégateur agréé (DSP2) : il lit tes comptes <b>en lecture seule</b>, avec ton accord donné sur le site de ta banque. Son mode « restreint » est <b>gratuit pour un usage personnel</b> et ne donne accès qu'aux comptes que tu relies toi-même. Les données passent par Enable Banking puis sont enregistrées sur cet ordinateur.</span></div>
       <ol class="steps">
-        <li>Crée un compte sur <a href="${esc(b.control_panel)}" target="_blank" rel="noopener">enablebanking.com</a>, puis une application de type <b>Production</b>.</li>
-        <li>Dans les adresses de redirection (« Redirect URLs »), mets exactement <code>${esc(b.redirect_url)}</code> <button type="button" class="link-btn" data-copy="${esc(b.redirect_url)}">Copier</button>. Si le panneau refuse une adresse en http, mets la même en https : tu colleras alors l'adresse de retour à la main (c'est prévu).</li>
-        <li>Laisse le panneau créer la clé dans le navigateur et <b>télécharge le fichier .pem</b>.</li>
-        <li>Active le mode gratuit avec « Activate by linking accounts » : relie tes comptes (La Banque Postale, Crédit Agricole, Revolut).</li>
-        <li>Reviens ici : colle l'identifiant de l'application et dépose le fichier .pem.</li>
+        <li>Crée un compte sur <a href="${esc(b.control_panel)}" target="_blank" rel="noopener">enablebanking.com</a>, puis une application avec l'environnement <b>Production</b>.</li>
+        <li>Remplis le formulaire : nom <code>Patrimoine</code>, description <code>Tableau de bord personnel de mes comptes, usage non commercial</code> <button type="button" class="link-btn" data-copy="Tableau de bord personnel de mes comptes, usage non commercial">Copier</button>, ton adresse e-mail pour la protection des données, et ces deux pages :
+          <br>politique de confidentialité <button type="button" class="link-btn" data-copy="${esc(b.privacy_url)}">Copier l'adresse</button> · conditions d'utilisation <button type="button" class="link-btn" data-copy="${esc(b.terms_url)}">Copier l'adresse</button></li>
+        <li>Adresse de redirection (« Redirect URL ») : <code>${esc(b.redirect_url)}</code> <button type="button" class="link-btn" data-copy="${esc(b.redirect_url)}">Copier</button>. Si le panneau refuse une adresse en http, mets la même en https : tu colleras alors l'adresse de retour à la main (c'est prévu).</li>
+        <li>Laisse le panneau créer la clé dans le navigateur : un fichier <b>.pem</b> part dans tes Téléchargements. Garde-le, il ne peut pas être récupéré.</li>
+        <li>Sur la page de l'application, clique <b>« Activate by linking accounts »</b> et relie <b>chacune</b> de tes banques (La Banque Postale, Crédit Agricole, Revolut) : une banque non reliée ici ne renverra aucun compte.</li>
+        <li>Reviens ici et dépose le fichier .pem : l'identifiant se remplit tout seul.</li>
       </ol>
       <div class="form-grid">
         <label class="field"><span>Identifiant de l'application (Application ID)</span><input class="input" name="app_id" value="${esc(b.app_id)}" required autocomplete="off"></label>
-        <label class="field"><span>Clé privée (.pem)</span><input class="input" type="file" name="pem" accept=".pem,.key,text/plain"><small>${b.configured ? "Déjà enregistrée : laisse vide pour la garder" : "Fichier téléchargé à l'étape 3"}</small></label>
+        <label class="field"><span>Clé privée (.pem)</span><input class="input" type="file" name="pem" accept=".pem,.key,text/plain"><small>${b.configured ? "Déjà enregistrée : laisse vide pour la garder" : "Le fichier téléchargé à l'étape 4"}</small></label>
         <label class="field"><span>Adresse de retour</span><input class="input" name="redirect_url" value="${esc(b.redirect_url)}"><small>Identique à celle déclarée chez Enable Banking</small></label>
       </div>
       <div class="note">${icon("lock")}<span>La clé reste sur cet ordinateur (<code>${esc(state.meta.data_dir)}/enablebanking.pem</code>, lisible par toi seul) et n'est jamais affichée.</span></div>`,
@@ -926,10 +944,19 @@ function openBankSetup() {
       if (file) body.private_key = await file.text();
       const r = await api("/api/banques/config", { method: "POST", body });
       d.close();
-      if (r.ok) toast(`Connexion prête : application « ${r.application?.name || "Enable Banking"} »`);
-      else toast(`Configuration enregistrée, mais le test a échoué : ${r.message}`, "error");
-      renderPage(false);
+      await loadMeta();
+      state.bank = await api("/api/banques");
+      if (!r.ok) { showChecks("Configuration enregistrée, mais le test a échoué", [r.message], false); return; }
+      if (r.warnings?.length) { showChecks(`Application « ${r.application?.name || "Enable Banking"} » trouvée, avec un point à vérifier`, r.warnings, true); return; }
+      toast(`Connexion prête : application « ${r.application?.name || "Enable Banking"} »`);
+      openBankAdd();
     },
+  });
+  const pem = $('[name="pem"]', dlg), appId = $('[name="app_id"]', dlg);
+  pem.addEventListener("change", () => {
+    // le panneau nomme le fichier d'après l'identifiant de l'application
+    const m = pem.files[0]?.name.match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i);
+    if (m && !appId.value.trim()) appId.value = m[0];
   });
   $("[data-forget]", dlg)?.addEventListener("click", async () => {
     dlg.close();
@@ -939,6 +966,17 @@ function openBankSetup() {
   });
 }
 const COUNTRIES = [["FR", "France"], ["LT", "Lituanie (Revolut)"], ["BE", "Belgique"], ["DE", "Allemagne"], ["ES", "Espagne"], ["IT", "Italie"], ["LU", "Luxembourg"], ["NL", "Pays-Bas"], ["PT", "Portugal"], ["IE", "Irlande"]];
+function showChecks(title, messages, canContinue) {
+  const dlg = openModal({
+    title,
+    body: messages.map((t) => `<div class="note warn">${icon("alert")}<span>${esc(t)}</span></div>`).join("")
+      + '<p class="muted" style="margin:0">Corrige dans le panneau Enable Banking, puis reviens ici.</p>',
+    foot: `<button type="button" class="btn" data-again>${icon("sliders", 16)} Revoir la configuration</button>${canContinue ? `<button type="button" class="btn primary" data-go>${icon("link", 16)} Ajouter une banque quand même</button>` : ""}`,
+  });
+  $("[data-again]", dlg).addEventListener("click", () => { dlg.close(); openBankSetup(); });
+  $("[data-go]", dlg)?.addEventListener("click", () => { dlg.close(); openBankAdd(); });
+  renderPage(false);
+}
 function openBankAdd(link = null) {
   const dlg = openModal({
     title: link ? `Reconnecter ${link.bank}` : "Ajouter une banque",
@@ -1418,7 +1456,16 @@ const ACTIONS = {
       await api(`/api/holdings/${h.id}`, { method: "DELETE" }); toast("Ligne supprimée"); refresh();
     }
   },
-  "bank-setup": () => openBankSetup(),
+  connect: async () => {
+    state.bank = await api("/api/banques");
+    if (state.bank.configured) openBankAdd(); else openBankSetup();
+  },
+  "demo-clear": async () => {
+    if (!(await confirmBox("Effacer les données de démonstration (comptes, opérations, placements, objectifs, budgets) ? Ton prénom et la configuration de la connexion bancaire sont gardés.", { title: "Effacer la démo", ok: "Effacer la démo", danger: true }))) return;
+    await api("/api/demo/effacer", { method: "POST" });
+    toast("Données de démonstration effacées"); state.month = null; await refresh();
+  },
+  "bank-setup": async () => { state.bank = state.bank || await api("/api/banques"); openBankSetup(); },
   "bank-add": () => openBankAdd(),
   "bank-reconnect": (el) => openBankAdd(state.bank.links.find((l) => l.id === Number(el.dataset.id))),
   "bank-map": (el) => openBankMap(Number(el.dataset.id)),
@@ -1454,7 +1501,7 @@ const ACTIONS = {
     state.month = null; location.hash = "#/apercu"; await refresh();
   },
   wipe: async () => {
-    if (!(await confirmBox("Effacer <b>toutes</b> les données : comptes, opérations, placements, objectifs, règles et budgets ? C'est définitif.", { title: "Tout effacer", ok: "Tout effacer", danger: true, typed: "EFFACER" }))) return;
+    if (!(await confirmBox("Effacer <b>toutes</b> les données : comptes, opérations, placements, objectifs, règles et budgets ? C'est définitif. Le prénom et la configuration de la connexion bancaire sont gardés.", { title: "Tout effacer", ok: "Tout effacer", danger: true, typed: "EFFACER" }))) return;
     await api("/api/wipe", { method: "POST", body: { confirm: "EFFACER" } });
     toast("Toutes les données ont été effacées"); state.month = null; location.hash = "#/apercu"; await refresh();
   },

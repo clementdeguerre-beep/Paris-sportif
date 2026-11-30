@@ -41,6 +41,10 @@ from patrimoine.textutil import clean_spaces, normalize
 # PATRIMOINE_EB_API : autre adresse d'API (essais contre une fausse API locale)
 API = os.environ.get("PATRIMOINE_EB_API") or "https://api.enablebanking.com"
 CONTROL_PANEL = "https://enablebanking.com/cp/applications"
+# pages à indiquer dans le formulaire d'une application « Production » (usage personnel)
+PRIVACY_URL = ("https://github.com/clementdeguerre-beep/Paris-sportif/blob/claude/magical-cray-hh3qpu/"
+               "patrimoine/CONFIDENTIALITE.md")
+TERMS_URL = PRIVACY_URL + "#conditions-dutilisation"
 SYNC_EVERY = timedelta(hours=6)          # les banques limitent les consultations sans l'utilisateur à 4 par jour
 FIRST_SYNC_DAYS = 365                    # la banque renvoie ce qu'elle a (souvent 90 jours au moins)
 # solde préféré : comptabilisé du moment, puis comptabilisé de clôture, puis disponible…
@@ -140,14 +144,16 @@ def error_message(status: int, response) -> str:
     except ValueError:
         detail = (response.text or "")[:200]
     if status == 401:
-        return ("Enable Banking refuse l'identification : vérifie l'identifiant de l'application et la clé privée "
-                f"(.pem) téléchargée à sa création. {detail}").strip()
+        return ("Enable Banking refuse l'identification : l'identifiant de l'application et la clé privée (.pem) "
+                "ne correspondent pas, ou l'application n'est pas encore activée (« Activate by linking accounts » "
+                f"dans le panneau). {detail}").strip()
     if status == 429:
         return ("La banque limite le nombre de consultations (4 par jour sans toi) : réessaie plus tard. "
                 f"{detail}").strip()
     if status == 403:
-        return ("Accès refusé : en mode gratuit, seuls les comptes reliés dans le panneau Enable Banking sont "
-                f"accessibles, et l'autorisation a peut-être expiré. {detail}").strip()
+        return ("Accès refusé : l'application n'est peut-être pas encore activée (« Activate by linking accounts » "
+                "dans le panneau Enable Banking), ou ce compte n'y a pas été relié, ou l'accord a expiré. "
+                f"{detail}").strip()
     return f"Enable Banking a répondu {status} : {detail or 'erreur inconnue'}."
 
 
@@ -446,7 +452,22 @@ def overview(con: sqlite3.Connection) -> dict:
                       "last_sync": link["last_sync"], "last_error": link["last_error"], "accounts": accounts})
     s = store.get_settings(con)
     return {"configured": configured(con), "app_id": s.get("eb_app_id") or "", "redirect_url": redirect_url(con),
-            "default_redirect": default_redirect(), "control_panel": CONTROL_PANEL, "links": links}
+            "default_redirect": default_redirect(), "control_panel": CONTROL_PANEL, "privacy_url": PRIVACY_URL,
+            "terms_url": TERMS_URL, "links": links,
+            "last_sync": max((l["last_sync"] for l in links if l["last_sync"]), default=None)}
+
+
+def check_application(application: dict, wanted_redirect: str) -> list[str]:
+    """Points à corriger dans le panneau, d'après la description de l'application renvoyée par l'API."""
+    warnings = []
+    if application.get("active") is False:
+        warnings.append("L'application n'est pas encore activée : dans le panneau Enable Banking, ouvre-la et clique "
+                        "« Activate by linking accounts », puis relie tes comptes (une fois par banque).")
+    urls = application.get("redirect_urls")
+    if isinstance(urls, list) and urls and wanted_redirect not in urls:
+        warnings.append(f"L'adresse de retour {wanted_redirect} n'est pas déclarée dans l'application (déclarées : "
+                        f"{', '.join(map(str, urls))}). Ajoute-la dans le panneau, ou mets ici celle qui y est déclarée.")
+    return warnings
 
 
 def mask_iban(iban: str) -> str:

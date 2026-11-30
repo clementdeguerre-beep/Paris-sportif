@@ -476,12 +476,27 @@ def export_all(con: sqlite3.Connection) -> dict:
             "tables": {t: [dict(r) for r in con.execute(f"SELECT * FROM {t}")] for t in BACKUP_TABLES}}
 
 
-def wipe(con: sqlite3.Connection) -> None:
+def wipe(con: sqlite3.Connection, keep_settings: bool = False) -> None:
+    """Efface les données. keep_settings garde le prénom, les objectifs chiffrés et la configuration
+    de la connexion bancaire (« Tout effacer » et « Effacer la démo »)."""
     from patrimoine.db import TABLES
     for t in reversed(TABLES):
+        if keep_settings and t == "settings":
+            continue
         con.execute(f"DELETE FROM {t}")
     con.execute("DELETE FROM sqlite_sequence")
     con.commit()
+
+
+DEMO_FORMAT = "Données de démonstration"
+
+
+def data_origin(con: sqlite3.Connection) -> dict:
+    """Y a-t-il des données de démo, des données réelles ?"""
+    demo = con.execute("SELECT COUNT(*) FROM imports WHERE format = ?", (DEMO_FORMAT,)).fetchone()[0] > 0
+    real = (con.execute("SELECT COUNT(*) FROM imports WHERE format != ?", (DEMO_FORMAT,)).fetchone()[0] > 0
+            or con.execute("SELECT COUNT(*) FROM bank_links").fetchone()[0] > 0)
+    return {"demo": demo, "real": real}
 
 
 def restore_all(con: sqlite3.Connection, data: dict) -> dict:

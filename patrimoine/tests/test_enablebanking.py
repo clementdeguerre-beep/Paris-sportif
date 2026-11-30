@@ -217,3 +217,38 @@ def test_api_endpoints(monkeypatch, keypair, fake, home):
         assert c.post("/api/banques/synchroniser", json={}).json()["added"] == 0
         assert c.delete(f"/api/banques/liens/{link_id}").json()["ok"]
         assert c.get("/api/banques").json()["links"] == []
+
+
+def test_application_checks():
+    ok = {"name": "Patrimoine", "active": True, "redirect_urls": [eb.default_redirect()]}
+    assert eb.check_application(ok, eb.default_redirect()) == []
+    inactive = eb.check_application({"active": False}, eb.default_redirect())
+    assert len(inactive) == 1 and "Activate by linking accounts" in inactive[0]
+    other = eb.check_application({"active": True, "redirect_urls": ["https://localhost:8502/api/banques/retour"]},
+                                 eb.default_redirect())
+    assert len(other) == 1 and "https://localhost:8502" in other[0]
+
+
+def test_wipe_and_demo_clear_keep_bank_config(monkeypatch, keypair, fake, home):
+    from fastapi.testclient import TestClient
+    from patrimoine.web.api import app
+    original = eb.client_for
+    monkeypatch.setattr(eb, "client_for",
+                        lambda con, http=None: original(con, http=httpx.Client(transport=httpx.MockTransport(fake))))
+    with TestClient(app) as c:
+        c.put("/api/settings", json={"prenom": "Alex"})
+        assert c.post("/api/banques/config", json={"app_id": "app-123", "private_key": keypair[0]}).json()["ok"]
+        c.post("/api/demo")
+        meta = c.get("/api/meta").json()
+        assert meta["origin"] == {"demo": True, "real": False} and meta["bank"]["configured"] is True
+        assert c.post("/api/demo/effacer").json()["ok"]
+        meta = c.get("/api/meta").json()
+        assert meta["counts"]["accounts"] == 0 and meta["settings"]["prenom"] == "Alex"
+        assert meta["bank"]["configured"] is True                     # la connexion reste configurée
+        c.post("/api/demo")
+        c.post("/api/accounts", json={"name": "Vrai compte", "type": "courant", "balance": 10})
+        c.post("/api/import/commit", json={"filename": "b.csv", "content": __import__("base64").b64encode(
+            fixture_bytes("boursorama.csv")).decode(), "new_account": {"name": "Bourso"}})
+        assert c.post("/api/demo/effacer").status_code == 400         # des données réelles existent
+        assert c.post("/api/wipe", json={"confirm": "EFFACER"}).json()["ok"]
+        assert c.get("/api/meta").json()["bank"]["configured"] is True

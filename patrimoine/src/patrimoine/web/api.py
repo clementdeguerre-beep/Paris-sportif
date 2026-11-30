@@ -130,6 +130,10 @@ def meta(con=Depends(get_con)) -> dict:
         "budgets": {k: store.euros(v) for k, v in store.get_budgets(con).items()},
         "data_dir": str(config.data_dir()),
         "last_import": con.execute("SELECT MAX(created_at) FROM imports").fetchone()[0],
+        "origin": store.data_origin(con),
+        "bank": {"configured": eb.configured(con),
+                 "links": con.execute("SELECT COUNT(*) FROM bank_links WHERE status != 'en_attente'").fetchone()[0],
+                 "last_sync": con.execute("SELECT MAX(last_sync) FROM bank_links").fetchone()[0]},
         "counts": {"transactions": con.execute("SELECT COUNT(*) FROM transactions").fetchone()[0],
                    "accounts": con.execute("SELECT COUNT(*) FROM accounts").fetchone()[0]},
     }
@@ -480,9 +484,20 @@ class WipeIn(BaseModel):
 
 @app.post("/api/wipe")
 def wipe(body: WipeIn, con=Depends(get_con)) -> dict:
+    """Efface toutes les données ; garde le prénom, les objectifs chiffrés et la connexion bancaire configurée."""
     if body.confirm != "EFFACER":
         raise HTTPException(400, "Confirmation manquante.")
-    store.wipe(con)
+    store.wipe(con, keep_settings=True)
+    return {"ok": True}
+
+
+@app.post("/api/demo/effacer")
+def clear_demo(con=Depends(get_con)) -> dict:
+    origin = store.data_origin(con)
+    if origin["real"]:
+        raise HTTPException(400, "Des données réelles (relevés ou banques connectées) existent déjà : utilise « Tout "
+                                 "effacer » dans Réglages si tu veux vraiment repartir de zéro.")
+    store.wipe(con, keep_settings=True)
     return {"ok": True}
 
 
@@ -512,8 +527,9 @@ def bank_config(body: BankConfigIn, con=Depends(get_con)) -> dict:
         application = eb.client_for(con).application()
     except eb.BankError as exc:
         return {"ok": False, "message": str(exc)}
-    return {"ok": True, "application": {k: application.get(k) for k in ("name", "environment", "active", "redirect_urls")
-                                        if k in application}}
+    return {"ok": True, "warnings": eb.check_application(application, eb.redirect_url(con)),
+            "application": {k: application.get(k) for k in ("name", "environment", "active", "redirect_urls")
+                            if k in application}}
 
 
 @app.delete("/api/banques/config")

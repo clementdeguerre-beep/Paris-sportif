@@ -86,14 +86,21 @@ comptes que tu as reliés toi-même. GoCardless (ex-Nordigen), l'ancienne soluti
 n'accepte plus de nouvelles inscriptions depuis juillet 2025.
 
 1. Crée un compte sur [enablebanking.com](https://enablebanking.com/cp/applications), puis une
-   application de type **Production**.
+   application avec l'environnement **Production**. Le formulaire demande une description
+   (« Tableau de bord personnel de mes comptes, usage non commercial »), une adresse e-mail pour la
+   protection des données (la tienne) et deux pages : la politique de confidentialité et les
+   conditions d'utilisation de [CONFIDENTIALITE.md](CONFIDENTIALITE.md) (adresses à copier dans
+   l'assistant de l'application).
 2. Déclare l'adresse de retour `http://localhost:8502/api/banques/retour` (bouton Copier dans
    l'application). Si le panneau exige une adresse en https, déclare la même en https : après
    l'accord de la banque, la page ne s'affichera pas ; colle alors son adresse dans « La banque t'a
    renvoyé vers une page qui ne s'affiche pas ? ».
-3. Laisse le panneau créer la clé et télécharge le fichier `.pem`.
-4. Active le mode gratuit (« Activate by linking accounts ») en reliant tes comptes.
-5. Dans Patrimoine : identifiant de l'application + fichier `.pem`, puis **Ajouter une banque**,
+3. Laisse le panneau créer la clé : le fichier `.pem` (nommé d'après l'identifiant de
+   l'application) arrive dans les Téléchargements. Garde-le : il ne peut pas être récupéré.
+4. Active le mode gratuit (« Activate by linking accounts ») en reliant **chacune** de tes banques :
+   une banque non reliée dans le panneau ne renvoie aucun compte.
+5. Dans Patrimoine (**Connecter ma banque**) : dépose le fichier `.pem` (l'identifiant se remplit
+   seul), puis choisis la banque,
    choisis-la (Crédit Agricole : ta caisse régionale ; Revolut : essaie Lituanie s'il n'est pas
    listé en France), donne ton accord sur le site de la banque et choisis où ranger chaque compte.
    Un compte déjà alimenté par des relevés peut être choisi : les opérations déjà présentes (même

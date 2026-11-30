@@ -31,7 +31,7 @@ def _path(rnd: random.Random, start: float, end: float, n: int, wobble: float) -
 def load_demo(con: sqlite3.Connection, today: date | None = None) -> dict:
     today = today or date.today()
     rnd = random.Random(2026)
-    store.wipe(con)
+    store.wipe(con, keep_settings=True)   # garde le prénom et la connexion bancaire configurée
     cur = ym(today)
     start = add_months(cur, -12)
     months = month_range(start, cur)
