@@ -948,7 +948,7 @@ function openBankSetup() {
       state.bank = await api("/api/banques");
       if (!r.ok) { showChecks("Configuration enregistrée, mais le test a échoué", [r.message], false); return; }
       if (r.warnings?.length) { showChecks(`Application « ${r.application?.name || "Enable Banking"} » trouvée, avec un point à vérifier`, r.warnings, true); return; }
-      toast(`Connexion prête : application « ${r.application?.name || "Enable Banking"} »`);
+      toast(`Connexion prête : application « ${r.application?.name || "Enable Banking"} »${r.adopted_redirect ? ` (adresse de retour reprise : ${r.adopted_redirect})` : ""}`);
       openBankAdd();
     },
   });
@@ -1014,9 +1014,29 @@ function openBankAdd(link = null) {
     btn.disabled = true;
     try {
       const r = await api("/api/banques/connexion", { method: "POST", body: { name: btn.dataset.name, country: btn.dataset.country, link_id: link?.id || null, max_validity: Number(btn.dataset.validity) || null } });
-      location.href = r.url;
+      if (state.bank.auto_return) { location.href = r.url; return; }
+      showPasteStep(btn.dataset.name, r.url);
     } catch (err) { btn.disabled = false; fail(err); }
   });
+  // adresse de retour en https (ou ailleurs) : la banque s'ouvre dans un nouvel onglet, on colle l'adresse de retour ici
+  const showPasteStep = (bankName, url) => {
+    $(".modal-body", dlg).innerHTML = `
+      <ol class="steps">
+        <li><a class="btn primary" href="${esc(url)}" target="_blank" rel="noopener">${icon("link", 16)} Ouvrir ${esc(bankName)}</a> : la page de ta banque s'ouvre dans un nouvel onglet. Donne ton accord (identifiant, puis validation dans l'application de la banque).</li>
+        <li>À la fin, ton navigateur affiche une <b>page d'erreur</b> (« Ce site ne peut pas fournir de connexion sécurisée » ou « Impossible d'accéder au site ») : c'est normal.</li>
+        <li>Copie l'adresse complète de cette page (clic dans la barre d'adresse, Ctrl+A, Ctrl+C). Elle commence par <code>${esc(state.bank.redirect_url)}?code=</code>. Reviens dans cet onglet et colle-la ici :</li>
+      </ol>
+      <div class="filters"><input class="input" name="pasted" placeholder="https://localhost:8502/api/banques/retour?code=…&state=…" style="flex:1 1 320px;width:auto" autocomplete="off"><button type="button" class="btn primary" data-paste-now>${icon("check", 15)} Valider</button></div>
+      <div class="hint">Fais-le dans les minutes qui suivent : le code de la banque n'est valable que peu de temps. Sinon, recommence avec « Ajouter une banque ».</div>`;
+    const go = async () => {
+      try {
+        const res = await api("/api/banques/retour", { method: "POST", body: { url: $('[name="pasted"]', dlg).value } });
+        dlg.close(); await openBankMap(res.link_id);
+      } catch (err) { fail(err); }
+    };
+    $("[data-paste-now]", dlg).addEventListener("click", go);
+    $('[name="pasted"]', dlg).addEventListener("keydown", (ev) => { if (ev.key === "Enter") { ev.preventDefault(); go(); } });
+  };
   $("[data-paste]", dlg).addEventListener("click", async () => {
     try {
       const r = await api("/api/banques/retour", { method: "POST", body: { url: $('[name="pasted"]', dlg).value } });

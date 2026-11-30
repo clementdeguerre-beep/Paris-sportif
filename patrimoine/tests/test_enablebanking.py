@@ -252,3 +252,14 @@ def test_wipe_and_demo_clear_keep_bank_config(monkeypatch, keypair, fake, home):
         assert c.post("/api/demo/effacer").status_code == 400         # des données réelles existent
         assert c.post("/api/wipe", json={"confirm": "EFFACER"}).json()["ok"]
         assert c.get("/api/meta").json()["bank"]["configured"] is True
+
+
+def test_https_redirect_declared_is_adopted(con, keypair):
+    eb.save_credentials(con, "app-123", keypair[0], "")
+    assert eb.overview(con)["auto_return"] is True
+    adopted = eb.adopt_redirect(con, {"redirect_urls": ["https://localhost:8502/api/banques/retour"]})
+    assert adopted == "https://localhost:8502/api/banques/retour"
+    assert eb.redirect_url(con) == adopted
+    assert eb.overview(con)["auto_return"] is False                 # la banque ne peut pas revenir seule : on colle
+    assert eb.check_application({"active": True, "redirect_urls": [adopted]}, eb.redirect_url(con)) == []
+    assert eb.adopt_redirect(con, {"redirect_urls": ["https://exemple.fr/autre"]}) is None

@@ -453,8 +453,27 @@ def overview(con: sqlite3.Connection) -> dict:
     s = store.get_settings(con)
     return {"configured": configured(con), "app_id": s.get("eb_app_id") or "", "redirect_url": redirect_url(con),
             "default_redirect": default_redirect(), "control_panel": CONTROL_PANEL, "privacy_url": PRIVACY_URL,
-            "terms_url": TERMS_URL, "links": links,
+            "terms_url": TERMS_URL, "links": links, "auto_return": auto_return(redirect_url(con)),
             "last_sync": max((l["last_sync"] for l in links if l["last_sync"]), default=None)}
+
+
+def adopt_redirect(con: sqlite3.Connection, application: dict) -> str | None:
+    """Si l'adresse de retour réglée n'est pas déclarée dans l'application mais qu'une adresse de retour de
+    Patrimoine l'est (par exemple la variante https), on la reprend. Renvoie l'adresse reprise."""
+    urls = application.get("redirect_urls")
+    if not isinstance(urls, list) or not urls or redirect_url(con) in urls:
+        return None
+    ours = [u for u in urls if isinstance(u, str) and u.split("?")[0].rstrip("/").endswith("/api/banques/retour")]
+    if not ours:
+        return None
+    store.set_settings(con, {"eb_redirect_url": ours[0]})
+    return ours[0]
+
+
+def auto_return(url: str) -> bool:
+    """La banque peut-elle renvoyer directement vers Patrimoine ? Sinon (https, autre adresse), l'utilisateur
+    colle l'adresse de la page de retour."""
+    return url.startswith((f"http://localhost:{config.PORT}/", f"http://127.0.0.1:{config.PORT}/"))
 
 
 def check_application(application: dict, wanted_redirect: str) -> list[str]:

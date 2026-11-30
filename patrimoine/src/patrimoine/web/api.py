@@ -527,7 +527,8 @@ def bank_config(body: BankConfigIn, con=Depends(get_con)) -> dict:
         application = eb.client_for(con).application()
     except eb.BankError as exc:
         return {"ok": False, "message": str(exc)}
-    return {"ok": True, "warnings": eb.check_application(application, eb.redirect_url(con)),
+    adopted = eb.adopt_redirect(con, application)
+    return {"ok": True, "adopted_redirect": adopted, "warnings": eb.check_application(application, eb.redirect_url(con)),
             "application": {k: application.get(k) for k in ("name", "environment", "active", "redirect_urls")
                             if k in application}}
 
