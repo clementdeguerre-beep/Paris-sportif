@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
 from datetime import date, datetime
 
@@ -303,24 +304,38 @@ def link_internal_transfers(con: sqlite3.Connection) -> int:
     for r in rows:
         if r["account_id"] in eligible:
             groups[abs(r["amount_cents"])][0 if r["amount_cents"] < 0 else 1].append(r)
+    texts: dict[int, tuple[str, set[str]]] = {}
+    scores: dict[tuple[int, int], int] = {}
+
+    def evidence(r: sqlite3.Row, other_account: int) -> int:
+        """Indices de virement d'une opération face à un autre compte (mis en cache : une opération d'un montant
+        courant est comparée à beaucoup d'autres)."""
+        key = (r["id"], other_account)
+        if key not in scores:
+            if r["id"] not in texts:
+                raw = normalize(f"{r['label']} {r['extra']}")
+                texts[r["id"]] = raw, set(raw.split())
+            raw, words = texts[r["id"]]
+            scores[key] = _transfer_evidence(words, raw, holder, banks[other_account])
+        return scores[key]
+
     targets: dict[int, str] = {}
     for debits, credits in groups.values():
         if not debits or not credits:
             continue
+        credits = sorted(credits, key=lambda c: c["date"])
+        days = [date.fromisoformat(c["date"]).toordinal() for c in credits]
         options = []
         for d in debits:
-            d_day, d_raw = date.fromisoformat(d["date"]), normalize(f"{d['label']} {d['extra']}")
-            for c in credits:
+            d_day = date.fromisoformat(d["date"]).toordinal()
+            lo, hi = bisect_left(days, d_day - TRANSFER_DAYS), bisect_right(days, d_day + TRANSFER_DAYS)
+            for c, c_day in zip(credits[lo:hi], days[lo:hi]):     # entrées à TRANSFER_DAYS jours au plus
                 if c["account_id"] == d["account_id"]:
                     continue
-                gap = abs((date.fromisoformat(c["date"]) - d_day).days)
-                if gap > TRANSFER_DAYS:
-                    continue
-                c_raw = normalize(f"{c['label']} {c['extra']}")
-                ev_d = _transfer_evidence(set(d_raw.split()), d_raw, holder, banks[c["account_id"]])
-                ev_c = _transfer_evidence(set(c_raw.split()), c_raw, holder, banks[d["account_id"]])
-                if ev_d and ev_c:                # les deux côtés ressemblent à un virement
-                    options.append((-(ev_d + ev_c), gap, d["id"], c["id"], d, c))
+                ev_d = evidence(d, c["account_id"])
+                ev_c = ev_d and evidence(c, d["account_id"])
+                if ev_c:                         # les deux côtés ressemblent à un virement
+                    options.append((-(ev_d + ev_c), abs(c_day - d_day), d["id"], c["id"], d, c))
         used: set[int] = set()
         for _, _, d_id, c_id, d, c in sorted(options):
             if d_id in used or c_id in used:

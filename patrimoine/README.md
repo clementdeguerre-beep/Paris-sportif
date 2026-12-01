@@ -16,6 +16,8 @@ budgets, abonnements, placements, objectifs et indépendance financière. Thème
 **En une commande (Chromebook avec Linux activé, Debian, Ubuntu)** : installe Patrimoine dans
 `~/Patrimoine` (dossier séparé : l'installation de Tennis Value n'est pas touchée), ajoute
 l'icône **Patrimoine** au lanceur et ouvre l'application. La même commande sert à mettre à jour.
+Quand une mise à jour change l'icône, le raccourci est remplacé : une icône épinglée à
+l'étagère est alors à épingler de nouveau depuis le lanceur.
 
 ```bash
 bash <(curl -fsSL https://raw.githubusercontent.com/clementdeguerre-beep/Paris-sportif/claude/magical-cray-hh3qpu/patrimoine/scripts/install_chromebook.sh)
