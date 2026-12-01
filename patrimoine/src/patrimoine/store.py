@@ -3,8 +3,9 @@ placements et objectifs."""
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
-from collections import Counter
+from collections import Counter, defaultdict
 from datetime import date, datetime
 
 from patrimoine import categories as cats
@@ -178,6 +179,7 @@ def delete_account(con: sqlite3.Connection, account_id: int) -> None:
     get_account(con, account_id)
     con.execute("DELETE FROM accounts WHERE id = ?", (account_id,))
     con.commit()
+    link_internal_transfers(con)
 
 
 def upsert_valuation(con: sqlite3.Connection, account_id: int, on: date, value_cents: int) -> None:
@@ -224,9 +226,123 @@ def recategorize(con: sqlite3.Connection) -> int:
                        "FROM transactions WHERE category_source != 'manuel'").fetchall()
     for r in rows:
         cat, source = cz.categorize(f"{r['label']} {r['extra']}", r["amount_cents"], r["bank_category"])
+        if r["category_source"] == "transfert" and source == "auto":
+            continue                     # virement entre ses comptes : il garde ce classement
         if cat != r["category"] or source != r["category_source"]:
             con.execute("UPDATE transactions SET category = ?, category_source = ? WHERE id = ?", (cat, source, r["id"]))
             changed += 1
+    return changed + link_internal_transfers(con)
+
+
+# --------------------------------------------------------------------------- virements entre ses propres comptes
+# Un virement de la Banque Postale vers le Crédit Agricole apparaît deux fois : une sortie sur l'un, une entrée
+# sur l'autre. Sans traitement, l'une compte comme une dépense et l'autre comme un revenu. On apparie les deux
+# côtés (même montant, sens opposés, deux comptes différents, à quelques jours d'écart) quand chacun ressemble à
+# un virement : mot « VIR », « TOP UP »… ; nom du titulaire ; nom de la banque de l'autre compte.
+TRANSFER_DAYS = 5
+TRANSFER_RX = re.compile(r"\b(?:VIR|VIRT|VRT|VIRMT|VIREMENTS?|TRANSFERT?|TRANSFERE|TOP ?UP|RECHARGE|"
+                         r"APPROVISIONNEMENT|ALIMENTATION|MOUVEMENT|EPARGNE)\b")
+NAME_STOP = {
+    "MONSIEUR", "MADAME", "MADEMOISELLE", "MR", "MME", "MLLE", "MRS", "MISS", "COMPTE", "CPTE", "CHEQUE", "CHEQUES",
+    "COURANT", "CCP", "LIVRET", "EPARGNE", "JOINT", "JOINTS", "PERSONNEL", "PERSO", "PRINCIPAL", "MAIN", "ACCOUNT",
+    "CURRENT", "SAVINGS", "CARTE", "CARD", "EUR", "EURO", "EUROS", "BANQUE", "POSTALE", "CREDIT", "AGRICOLE",
+    "REVOLUT", "DEPOT", "DEPOTS", "VUE", "PEA", "ASSURANCE", "VIE", "PRO", "SOCIETE", "PARTICULIER", "ET", "OU",
+    "LES", "DES", "DUO", "PLUS", "PREMIUM", "STANDARD", "METAL", "PERSONAL", "POCKET",
+}
+BANK_STOP = {"LA", "LE", "LES", "DU", "DE", "DES", "BANQUE", "BANK", "CREDIT", "CAISSE", "SOCIETE", "MUTUEL", "SA", "ET"}
+SAVING_TYPES = ("epargne", "investissement", "assurance-vie", "crypto")
+
+
+def _words(text: str) -> set[str]:
+    return set(normalize(text).split())
+
+
+def holder_tokens(con: sqlite3.Connection) -> set[str]:
+    """Mots du nom du titulaire, tirés des noms de comptes donnés par les banques (« MONSIEUR DUPONT JEAN ») et du
+    prénom des réglages. Calculés sur l'ordinateur, jamais enregistrés ailleurs."""
+    names = [r[0] for r in con.execute("SELECT name FROM bank_accounts")]
+    names += [r[0] for r in con.execute("SELECT name FROM accounts")]
+    names.append(str(get_settings(con).get("prenom") or ""))
+    return {w for n in names for w in _words(n) if len(w) >= 3 and not w.isdigit() and w not in NAME_STOP}
+
+
+def _bank_tokens(institution: str) -> set[str]:
+    return {w for w in _words(institution or "") if len(w) >= 4 and w not in BANK_STOP}
+
+
+def _transfer_evidence(text: set[str], raw: str, holder: set[str], other_bank: set[str]) -> int:
+    score = 1 if TRANSFER_RX.search(raw) else 0
+    if len(holder & text) >= 2:
+        score += 2                       # nom et prénom du titulaire
+    if other_bank & text:
+        score += 2                       # banque de l'autre compte (« CB REVOLUT » pour recharger Revolut)
+    return score
+
+
+def _pair_categories(debit_type: str, credit_type: str) -> tuple[str, str]:
+    """Catégories (sortie, entrée) : un versement du compte courant vers un livret ou un placement reste de
+    l'épargne côté compte courant (taux d'épargne juste) ; tout le reste est un virement interne, ignoré."""
+    if debit_type == "courant" and credit_type in SAVING_TYPES:
+        return "epargne", "virements"
+    if debit_type in SAVING_TYPES and credit_type == "courant":
+        return "virements", "epargne"
+    return "virements", "virements"
+
+
+def link_internal_transfers(con: sqlite3.Connection) -> int:
+    """Repère les virements entre ses propres comptes et les sort des revenus et des dépenses.
+    Ne touche ni aux opérations corrigées à la main, ni à celles classées par une règle de l'utilisateur.
+    Renvoie le nombre d'opérations reclassées."""
+    accounts = {r["id"]: dict(r) for r in con.execute("SELECT id, institution, type FROM accounts")}
+    eligible = {i for i, a in accounts.items() if a["type"] != "credit"}
+    banks = {i: _bank_tokens(a["institution"]) for i, a in accounts.items()}
+    holder = holder_tokens(con)
+    rows = con.execute("SELECT id, account_id, date, label, extra, amount_cents, bank_category, category, category_source "
+                       "FROM transactions WHERE category_source IN ('auto', 'transfert') AND amount_cents != 0").fetchall()
+    groups: dict[int, tuple[list, list]] = defaultdict(lambda: ([], []))
+    for r in rows:
+        if r["account_id"] in eligible:
+            groups[abs(r["amount_cents"])][0 if r["amount_cents"] < 0 else 1].append(r)
+    targets: dict[int, str] = {}
+    for debits, credits in groups.values():
+        if not debits or not credits:
+            continue
+        options = []
+        for d in debits:
+            d_day, d_raw = date.fromisoformat(d["date"]), normalize(f"{d['label']} {d['extra']}")
+            for c in credits:
+                if c["account_id"] == d["account_id"]:
+                    continue
+                gap = abs((date.fromisoformat(c["date"]) - d_day).days)
+                if gap > TRANSFER_DAYS:
+                    continue
+                c_raw = normalize(f"{c['label']} {c['extra']}")
+                ev_d = _transfer_evidence(set(d_raw.split()), d_raw, holder, banks[c["account_id"]])
+                ev_c = _transfer_evidence(set(c_raw.split()), c_raw, holder, banks[d["account_id"]])
+                if ev_d and ev_c:                # les deux côtés ressemblent à un virement
+                    options.append((-(ev_d + ev_c), gap, d["id"], c["id"], d, c))
+        used: set[int] = set()
+        for _, _, d_id, c_id, d, c in sorted(options):
+            if d_id in used or c_id in used:
+                continue
+            used |= {d_id, c_id}
+            targets[d_id], targets[c_id] = _pair_categories(accounts[d["account_id"]]["type"],
+                                                            accounts[c["account_id"]]["type"])
+    changed = 0
+    cz = None
+    for r in rows:
+        want = targets.get(r["id"])
+        if want:
+            if r["category"] != want or r["category_source"] != "transfert":
+                con.execute("UPDATE transactions SET category = ?, category_source = 'transfert' WHERE id = ?",
+                            (want, r["id"]))
+                changed += 1
+        elif r["category_source"] == "transfert":       # l'autre côté a disparu : classement habituel
+            cz = cz or categorizer(con)
+            cat, source = cz.categorize(f"{r['label']} {r['extra']}", r["amount_cents"], r["bank_category"])
+            con.execute("UPDATE transactions SET category = ?, category_source = ? WHERE id = ?", (cat, source, r["id"]))
+            changed += 1
+    con.commit()
     return changed
 
 
@@ -275,6 +391,8 @@ def import_rows(con: sqlite3.Connection, account_id: int, rows: list[Row], *, fi
         # solde inconnu : on ancre à 0 à la dernière opération ; l'interface invite à le renseigner
         con.execute("UPDATE accounts SET balance_date = ? WHERE id = ?", (dmax, account_id))
     con.commit()
+    if added:
+        link_internal_transfers(con)
     return {"added": added, "duplicates": duplicates, "rows": len(rows), "import_id": import_id,
             "date_min": dmin, "date_max": dmax}
 
@@ -341,6 +459,7 @@ def update_transaction(con: sqlite3.Connection, tx_id: int, *, category: str | N
 def delete_transaction(con: sqlite3.Connection, tx_id: int) -> None:
     con.execute("DELETE FROM transactions WHERE id = ?", (tx_id,))
     con.commit()
+    link_internal_transfers(con)
 
 
 def add_manual_transaction(con: sqlite3.Connection, account_id: int, on: date, label: str, amount_cents: int,

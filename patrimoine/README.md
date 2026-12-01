@@ -186,8 +186,16 @@ aussi toutes les opérations dont le libellé contient… », la correction devi
 appliquée au passé et aux prochains imports. Une correction à la main n'est jamais écrasée.
 
 Les virements vers livrets, PEA ou assurance-vie comptent comme **épargne** (ni dépense ni
-revenu) ; les virements entre tes propres comptes sont ignorés ; un remboursement se déduit des
-dépenses de sa catégorie ; les gains des sites de paris se déduisent des mises.
+revenu) ; un remboursement se déduit des dépenses de sa catégorie ; les gains des sites de paris se
+déduisent des mises.
+
+**Virements entre tes propres comptes** (Banque Postale → Crédit Agricole, recharge Revolut…) : ils
+apparaissent deux fois, une sortie sur un compte et une entrée sur l'autre. L'application apparie les
+deux côtés (même montant, sens opposés, à 5 jours au plus) quand chacun ressemble à un virement : mot
+« VIR », « Top-Up »…, ton nom, ou le nom de la banque de l'autre compte. Ils passent alors en
+« Virements internes », ni dépense ni revenu (un versement vers un livret suivi reste de l'épargne). Une
+dépense et un virement reçu d'un tiers du même montant ne sont pas confondus. Une opération corrigée
+à la main ou classée par une de tes règles n'est jamais modifiée.
 
 ## Sauvegarde
 

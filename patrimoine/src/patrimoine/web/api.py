@@ -78,8 +78,21 @@ def autosync_loop(stop: threading.Event) -> None:
             return
 
 
+def reclassify_transfers() -> None:
+    """Au démarrage : les virements entre ses propres comptes déjà enregistrés sortent des revenus et dépenses."""
+    try:
+        con = db.connect()
+        try:
+            store.link_internal_transfers(con)
+        finally:
+            con.close()
+    except Exception:                  # ne jamais empêcher l'application de démarrer
+        log.exception("repérage des virements internes")
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    reclassify_transfers()
     stop = threading.Event()
     if not os.environ.get("PATRIMOINE_NO_AUTOSYNC"):
         threading.Thread(target=autosync_loop, args=(stop,), daemon=True, name="autosync").start()

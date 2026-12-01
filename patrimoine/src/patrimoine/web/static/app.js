@@ -726,7 +726,7 @@ async function loadTxTable() {
     ${data.items.map((t) => `<tr>
       <td class="num" style="white-space:nowrap">${esc(relDay(t.date))}</td>
       <td><div class="tx-label" title="${esc(t.label)}">${esc(t.pretty)}</div><div class="tx-raw">${esc(t.note ? `Note : ${t.note}` : t.label)}</div></td>
-      <td><button class="cat-btn ${t.category_source === "manuel" ? "manual" : ""}" data-action="edit-tx" data-id="${t.id}" title="${t.category_source === "manuel" ? "Corrigée à la main" : t.category_source === "regle" ? "Classée par une de tes règles" : "Classée automatiquement"}">${icon(catIcon(t.category), 14)}<span>${esc(t.category_label)}</span></button></td>
+      <td><button class="cat-btn ${t.category_source === "manuel" ? "manual" : ""}" data-action="edit-tx" data-id="${t.id}" title="${t.category_source === "manuel" ? "Corrigée à la main" : t.category_source === "regle" ? "Classée par une de tes règles" : t.category_source === "transfert" ? "Virement entre deux de tes comptes : ni dépense ni revenu" : "Classée automatiquement"}">${icon(catIcon(t.category), 14)}<span>${esc(t.category_label)}</span></button></td>
       <td class="muted" style="white-space:nowrap">${esc(t.account_name)}</td>
       <td class="r"><b>${amountCell(t.amount)}</b></td></tr>`).join("")}</tbody></table></div>
     ${data.total > data.items.length ? `<button class="btn small" data-action="tx-more">Afficher plus (${NF0.format(data.total - data.items.length)} restantes)</button>` : ""}`;

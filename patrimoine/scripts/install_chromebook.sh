@@ -13,6 +13,24 @@ DEST="${DEST:-$HOME/Patrimoine}"
 
 command -v apt-get >/dev/null || { echo "Ce script demande Debian ou Ubuntu (apt)."; exit 1; }
 
+# Raccourci du lanceur ChromeOS. ChromeOS garde en mémoire l'icône d'un raccourci tant que son nom de fichier
+# ne change pas : le raccourci porte donc le nom du logo, et l'ancien (patrimoine.desktop) est supprimé.
+APPS="$HOME/.local/share/applications"
+write_desktop() {      # $1 = dossier patrimoine/
+  mkdir -p "$APPS"
+  cat > "$APPS/patrimoine-cairn.desktop" <<DESKTOP
+[Desktop Entry]
+Type=Application
+Name=Patrimoine
+Comment=Tableau de bord de finances personnelles : comptes, dépenses, budgets, placements
+Exec=$1/scripts/lancer.sh
+Icon=$1/src/patrimoine/web/static/logo-cairn.png
+Terminal=false
+Categories=Office;Finance;
+DESKTOP
+  rm -f "$APPS/patrimoine.desktop"
+}
+
 # Dépendances vérifiées par empreinte (requirements.lock) : une bibliothèque modifiée ou piégée est refusée.
 # Si l'ordinateur n'a pas de paquet précompilé pour une version figée, installation classique en dernier recours ;
 # jamais quand une empreinte ne correspond pas (signe d'un téléchargement altéré).
@@ -51,17 +69,7 @@ install_deps || exit 1
 
 echo "== 4/4 Icône Patrimoine dans le lanceur"
 chmod +x scripts/lancer.sh
-mkdir -p "$HOME/.local/share/applications"
-cat > "$HOME/.local/share/applications/patrimoine.desktop" <<DESKTOP
-[Desktop Entry]
-Type=Application
-Name=Patrimoine
-Comment=Tableau de bord de finances personnelles : comptes, dépenses, budgets, placements
-Exec=$DEST/patrimoine/scripts/lancer.sh
-Icon=$DEST/patrimoine/src/patrimoine/web/static/logo-cairn.png
-Terminal=false
-Categories=Office;Finance;
-DESKTOP
+write_desktop "$DEST/patrimoine"
 
 echo
 echo "Terminé. Pour ouvrir l'application : icône « Patrimoine » dans le lanceur (dossier Applications Linux)."

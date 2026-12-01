@@ -32,12 +32,25 @@ running() {
   fi
 }
 
-# icône du lanceur : si le raccourci pointe encore vers l'ancienne image, on le met à jour
-# (ChromeOS ne relit l'icône que lorsque le fichier .desktop change)
-DESKTOP="$HOME/.local/share/applications/patrimoine.desktop"
-ICON="$PWD/src/patrimoine/web/static/logo-cairn.png"
-if [ -f "$DESKTOP" ] && [ -f "$ICON" ] && ! grep -qxF "Icon=$ICON" "$DESKTOP"; then
-  sed -i "s|^Icon=.*|Icon=$ICON|" "$DESKTOP"
+# Raccourci du lanceur ChromeOS. ChromeOS garde en mémoire l'icône d'un raccourci tant que son nom de fichier
+# ne change pas : le raccourci porte donc le nom du logo, et l'ancien (patrimoine.desktop) est supprimé.
+APPS="$HOME/.local/share/applications"
+write_desktop() {      # $1 = dossier patrimoine/
+  mkdir -p "$APPS"
+  cat > "$APPS/patrimoine-cairn.desktop" <<DESKTOP
+[Desktop Entry]
+Type=Application
+Name=Patrimoine
+Comment=Tableau de bord de finances personnelles : comptes, dépenses, budgets, placements
+Exec=$1/scripts/lancer.sh
+Icon=$1/src/patrimoine/web/static/logo-cairn.png
+Terminal=false
+Categories=Office;Finance;
+DESKTOP
+  rm -f "$APPS/patrimoine.desktop"
+}
+if [ -f "$APPS/patrimoine.desktop" ]; then
+  write_desktop "$PWD"              # ancien raccourci : remplacé par celui du nouveau logo
 fi
 
 if ! running; then
