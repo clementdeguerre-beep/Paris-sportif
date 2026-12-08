@@ -118,3 +118,41 @@ def test_existing_data_is_reclassified(con):
     assert store.link_internal_transfers(con) == 2
     assert flows(con)["income"] == 0 and flows(con)["expenses"] == 0
     assert store.link_internal_transfers(con) == 0                            # rien de plus au second passage
+
+
+def test_nearest_candidates_first_within_the_window():
+    days = [1, 2, 3, 10, 11]
+    assert store._nearest(days, 5, 5, 2) == [2, 1]                # 3 (2 jours), puis 2 (3 jours)
+    assert store._nearest(days, 5, 5, 10) == [2, 1, 0, 3]         # 11 est à 6 jours : hors fenêtre
+    assert store._nearest([4, 8], 6, 5, 10) == [1, 0]             # égalité : la plus tardive d'abord
+    assert store._nearest([], 6, 5, 10) == []
+
+
+def test_noise_on_the_same_account_does_not_hide_the_transfer(con):
+    """Des dizaines d'entrées du même montant sur le compte d'origine n'empêchent pas de trouver l'autre côté."""
+    lbp = account(con, "MONSIEUR DUPONT JEAN", "La Banque Postale")
+    ca = account(con, "JEAN DUPONT", "Crédit Agricole du Centre")
+    store.import_rows(con, lbp, [Row("2026-11-03", f"VIR RECU REMBOURSEMENT {i}", "", 20000, None, "") for i in range(40)])
+    add(con, lbp, "2026-11-03", "VIREMENT POUR M JEAN DUPONT", -20000)
+    add(con, ca, "2026-11-04", "VIR SEPA RECU /DE M. JEAN DUPONT", 20000)
+    assert tuple(tx(con, "VIREMENT POUR M JEAN DUPONT")) == ("virements", "transfert")
+
+
+def test_crafted_statements_stay_fast(con):
+    """Relevés piégés : des milliers de virements identiques le même jour. Avant, le travail était quadratique
+    (3 000 + 3 000 lignes : plus de 30 s et près de 1 Go) ; il est maintenant proportionnel au nombre de lignes."""
+    import time
+    a = account(con, "A", "Banque A")
+    b = account(con, "B", "Banque B")
+    rows = [(a, "2026-11-02", "VIR SEPA EMIS", -100, f"d{i}") for i in range(3000)]
+    rows += [(b, "2026-11-02", "VIR SEPA RECU", 100, f"c{i}") for i in range(3000)]
+    con.executemany("INSERT INTO transactions(account_id, date, label, extra, amount_cents, category, category_source, "
+                    "dedupe_key, created_at) VALUES (?, ?, ?, '', ?, 'autres', 'auto', ?, '2026-11-02')", rows)
+    con.commit()
+    start = time.perf_counter()
+    changed = store.link_internal_transfers(con)
+    assert time.perf_counter() - start < 5
+    pairs = con.execute("SELECT SUM(amount_cents < 0), SUM(amount_cents > 0) FROM transactions "
+                        "WHERE category_source = 'transfert'").fetchone()
+    assert changed > 0 and pairs[0] == pairs[1] == changed // 2     # des paires complètes, jamais un côté seul
+    assert store.link_internal_transfers(con) == 0                 # stable au passage suivant (démarrage)

@@ -237,7 +237,8 @@ src/patrimoine/
   db.py, config.py       base SQLite (montants en centimes) et emplacement des données
   verrou.py              code PIN (argon2id), code de secours, blocages, sessions, biométrie (WebAuthn)
   web/api.py             API JSON (FastAPI), écoute sur 127.0.0.1
-  web/guard.py           garde de toutes les routes : verrou, anti-CSRF, taille des requêtes, en-têtes de sécurité
+  web/guard.py           garde de toutes les routes : verrou, anti-CSRF, sondes d'autres sites, taille des
+                         requêtes, en-têtes de sécurité
   web/verrou_api.py      routes du verrouillage (/api/verrou/…)
   web/static/            interface (HTML, CSS, JavaScript sans bibliothèque, graphiques SVG) ; verrou.js : écran de verrouillage
 requirements.lock        dépendances figées avec leurs empreintes (installation vérifiée)

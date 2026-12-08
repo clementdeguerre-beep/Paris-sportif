@@ -27,6 +27,8 @@ personne d'autre.
 **Protection locale** : l'interface est verrouillée par un code PIN, dont seule une empreinte
 argon2id est enregistrée. La biométrie éventuelle reste dans l'appareil de la personne :
 Patrimoine n'en garde qu'une clé publique, jamais d'image ni d'empreinte.
+Le serveur n'écoute que sur l'ordinateur (127.0.0.1) et refuse les requêtes envoyées par
+d'autres sites ouverts dans le navigateur.
 
 **Durée** : tant que la personne les garde. L'accord donné à la banque dure au plus 180 jours ;
 il peut être retiré à tout moment, dans Patrimoine (« Retirer » la connexion), dans le panneau

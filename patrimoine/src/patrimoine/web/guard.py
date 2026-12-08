@@ -1,7 +1,8 @@
 """Garde du serveur local, devant toutes les routes.
 
 1. Requêtes de modification acceptées seulement depuis l'application elle-même (anti-CSRF) : un site
-   malveillant ouvert dans le même navigateur ne peut rien changer.
+   malveillant ouvert dans le même navigateur ne peut rien changer. Depuis un autre site, seule l'ouverture
+   d'une page entière passe (lien, retour de la banque) : pas de sonde ni de chargement de morceaux.
 2. Verrou : toute route /api exige un jeton de session (en-tête Authorization), sauf la petite liste
    PUBLIC (écran de verrouillage, santé du serveur, retour de la banque protégé par son « state »).
 3. Taille des requêtes bornée avant lecture : pas de saturation de la mémoire par un envoi énorme.
@@ -61,6 +62,15 @@ def bearer(headers: Headers) -> str | None:
     return value[7:].strip() if value[:7].lower() == "bearer " else None
 
 
+def foreign_subrequest(headers: Headers) -> bool:
+    """Requête lancée par une page d'un autre site (en-têtes Fetch Metadata du navigateur) autre qu'une ouverture
+    de page entière : image, script, fetch, iframe… Un site tiers ne peut ni sonder l'application ni en charger des
+    morceaux. Restent permis : un lien ou un favori vers l'application, et le retour de la banque."""
+    if headers.get("sec-fetch-site") not in ("cross-site", "same-site"):
+        return False
+    return not (headers.get("sec-fetch-mode") == "navigate" and headers.get("sec-fetch-dest") == "document")
+
+
 def cross_site(headers: Headers) -> bool:
     host = headers.get("host", "")
     origin = headers.get("origin")
@@ -95,6 +105,8 @@ class Guard:
 
         if method not in SAFE_METHODS and cross_site(headers):
             return await refuse(403, "Requête refusée : elle ne vient pas de l'application Patrimoine.")
+        if foreign_subrequest(headers):
+            return await refuse(403, "Requête refusée : elle vient d'un autre site.")
 
         public = (method, path) in PUBLIC
         if is_api and not public:

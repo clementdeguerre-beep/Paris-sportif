@@ -20,6 +20,26 @@ def test_cross_site_changes_are_refused(client):
     assert ok.status_code == 200
 
 
+def test_other_sites_cannot_probe_or_embed_the_app(anon):
+    """Fetch Metadata : depuis un autre site, seule l'ouverture d'une page entière passe."""
+    def fetch(site, mode, dest):
+        return {"sec-fetch-site": site, "sec-fetch-mode": mode, "sec-fetch-dest": dest}
+    for path in ("/api/health", "/api/verrou", "/", "/static/app.js", "/static/logo-rond.png"):
+        for headers in (fetch("cross-site", "no-cors", "image"), fetch("cross-site", "cors", "empty"),
+                        fetch("cross-site", "no-cors", "script"), fetch("same-site", "no-cors", "empty"),
+                        fetch("cross-site", "navigate", "iframe")):
+            assert anon.get(path, headers=headers).status_code == 403, (path, headers)
+    # lien ou favori vers l'application, retour de la banque : pages entières, acceptées
+    assert anon.get("/", headers=fetch("cross-site", "navigate", "document")).status_code == 200
+    assert anon.get("/", headers=fetch("none", "navigate", "document")).status_code == 200
+    back = anon.get("/api/banques/retour", params={"code": "x", "state": "inconnu"}, follow_redirects=False,
+                    headers=fetch("cross-site", "navigate", "document"))
+    assert back.status_code != 403                     # la garde laisse passer ; le jeton « state » fait le reste
+    # l'application elle-même, et les outils sans en-têtes Fetch Metadata (curl)
+    assert anon.get("/api/health", headers=fetch("same-origin", "cors", "empty")).status_code == 200
+    assert anon.get("/api/health").status_code == 200
+
+
 def test_form_post_without_json_does_nothing(client):
     # un formulaire envoyé par un autre site (text/plain) ne déclenche rien, même sans en-tête Origin
     r = client.post("/api/demo", content=b"x", headers={"content-type": "text/plain"})

@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
-from bisect import bisect_left, bisect_right
+from bisect import bisect_left
 from collections import Counter, defaultdict
 from datetime import date, datetime
 
@@ -241,6 +241,9 @@ def recategorize(con: sqlite3.Connection) -> int:
 # côtés (même montant, sens opposés, deux comptes différents, à quelques jours d'écart) quand chacun ressemble à
 # un virement : mot « VIR », « TOP UP »… ; nom du titulaire ; nom de la banque de l'autre compte.
 TRANSFER_DAYS = 5
+# entrées du même montant examinées pour une sortie, par compte, les plus proches en date d'abord : le travail reste
+# proportionnel au nombre d'opérations, même face à un relevé piégé de milliers de lignes identiques
+TRANSFER_CANDIDATES = 10
 TRANSFER_RX = re.compile(r"\b(?:VIR|VIRT|VRT|VIRMT|VIREMENTS?|TRANSFERT?|TRANSFERE|TOP ?UP|RECHARGE|"
                          r"APPROVISIONNEMENT|ALIMENTATION|MOUVEMENT|EPARGNE)\b")
 NAME_STOP = {
@@ -290,6 +293,25 @@ def _pair_categories(debit_type: str, credit_type: str) -> tuple[str, str]:
     return "virements", "virements"
 
 
+def _nearest(days: list[int], day: int, max_gap: int, k: int) -> list[int]:
+    """Indices (k au plus) des jours de `days` (triés) à max_gap jours au plus de `day`, les plus proches d'abord."""
+    right = bisect_left(days, day)
+    left = right - 1
+    out: list[int] = []
+    while len(out) < k:
+        left_ok = left >= 0 and day - days[left] <= max_gap
+        right_ok = right < len(days) and days[right] - day <= max_gap
+        if right_ok and (not left_ok or days[right] - day <= day - days[left]):
+            out.append(right)
+            right += 1
+        elif left_ok:
+            out.append(left)
+            left -= 1
+        else:
+            break
+    return out
+
+
 def link_internal_transfers(con: sqlite3.Connection) -> int:
     """Repère les virements entre ses propres comptes et les sort des revenus et des dépenses.
     Ne touche ni aux opérations corrigées à la main, ni à celles classées par une règle de l'utilisateur.
@@ -323,26 +345,30 @@ def link_internal_transfers(con: sqlite3.Connection) -> int:
     for debits, credits in groups.values():
         if not debits or not credits:
             continue
-        credits = sorted(credits, key=lambda c: c["date"])
-        days = [date.fromisoformat(c["date"]).toordinal() for c in credits]
+        by_account: dict[int, tuple[list, list[int]]] = {}       # entrées de chaque compte, triées par date
+        for c in sorted(credits, key=lambda c: c["date"]):
+            same, days = by_account.setdefault(c["account_id"], ([], []))
+            same.append(c)
+            days.append(date.fromisoformat(c["date"]).toordinal())
+        by_id = {r["id"]: r for r in debits + credits}
         options = []
         for d in debits:
             d_day = date.fromisoformat(d["date"]).toordinal()
-            lo, hi = bisect_left(days, d_day - TRANSFER_DAYS), bisect_right(days, d_day + TRANSFER_DAYS)
-            for c, c_day in zip(credits[lo:hi], days[lo:hi]):     # entrées à TRANSFER_DAYS jours au plus
-                if c["account_id"] == d["account_id"]:
+            for account_id, (same, days) in by_account.items():
+                if account_id == d["account_id"]:
                     continue
-                ev_d = evidence(d, c["account_id"])
-                ev_c = ev_d and evidence(c, d["account_id"])
-                if ev_c:                         # les deux côtés ressemblent à un virement
-                    options.append((-(ev_d + ev_c), abs(c_day - d_day), d["id"], c["id"], d, c))
+                for i in _nearest(days, d_day, TRANSFER_DAYS, TRANSFER_CANDIDATES):
+                    ev_d = evidence(d, account_id)
+                    ev_c = ev_d and evidence(same[i], d["account_id"])
+                    if ev_c:                     # les deux côtés ressemblent à un virement
+                        options.append((-(ev_d + ev_c), abs(days[i] - d_day), d["id"], same[i]["id"]))
         used: set[int] = set()
-        for _, _, d_id, c_id, d, c in sorted(options):
+        for _, _, d_id, c_id in sorted(options):
             if d_id in used or c_id in used:
                 continue
             used |= {d_id, c_id}
-            targets[d_id], targets[c_id] = _pair_categories(accounts[d["account_id"]]["type"],
-                                                            accounts[c["account_id"]]["type"])
+            targets[d_id], targets[c_id] = _pair_categories(accounts[by_id[d_id]["account_id"]]["type"],
+                                                            accounts[by_id[c_id]["account_id"]]["type"])
     changed = 0
     cz = None
     for r in rows:
