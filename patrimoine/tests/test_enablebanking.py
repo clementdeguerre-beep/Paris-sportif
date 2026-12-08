@@ -178,9 +178,17 @@ def test_errors_are_explained(con, client):
     state = con.execute("SELECT state FROM bank_links").fetchone()[0]
     with pytest.raises(eb.BankError, match="422.*Code expiré"):
         eb.complete(con, client, "mauvais", state)
-    with pytest.raises(eb.BankError, match="refusé"):
-        eb.code_from_url("http://localhost:8502/api/banques/retour?error=access_denied&state=x")
-    assert eb.code_from_url("https://localhost:8502/api/banques/retour?code=abc&state=xyz") == ("abc", "xyz")
+    # adresse collée : le refus de la banque est expliqué pour une demande en cours…
+    with pytest.raises(eb.BankError, match="refusé ou annulé l'autorisation : Annulé par le client"):
+        eb.finish_pasted(con, f"http://localhost:8502/api/banques/retour?error=access_denied&"
+                              f"error_description=Annul%C3%A9+par+le+client&state={state}", client)
+    # …mais un texte arrivé avec un « state » inconnu n'est jamais repris (n'importe qui fabrique ces adresses)
+    with pytest.raises(eb.BankError) as refused:
+        eb.finish_pasted(con, "http://localhost:8502/api/banques/retour?error=x&error_description=Appelez+le+01&state=x",
+                         client)
+    assert "Appelez" not in str(refused.value) and str(refused.value) == eb.UNKNOWN_RETURN
+    with pytest.raises(eb.BankError, match="code d'autorisation"):
+        eb.finish_pasted(con, "https://localhost:8502/une/autre/page", client)
 
 
 def test_transaction_mapping():
@@ -209,12 +217,14 @@ def test_api_endpoints(monkeypatch, keypair, fake, home):
         url = c.post("/api/banques/connexion", json={"name": "Revolut", "country": "FR"}).json()["url"]
         assert url.startswith("https://banque.example/")
         bad = c.get("/api/banques/retour", params={"code": "x", "state": "inconnu"}, follow_redirects=False)
-        assert bad.status_code == 303 and "banque_erreur=" in bad.headers["location"]
+        assert bad.status_code == 303 and bad.headers["location"] == "/#/comptes?retour=inconnu"
         from patrimoine import db
         state = db.connect().execute("SELECT state FROM bank_links").fetchone()[0]
         ok = c.get("/api/banques/retour", params={"code": "code-ok", "state": state}, follow_redirects=False)
-        assert ok.status_code == 303 and ok.headers["location"].startswith("/#/comptes?banque=")
-        link_id = int(ok.headers["location"].rsplit("=", 1)[1])
+        assert ok.status_code == 303 and ok.headers["location"].startswith("/#/comptes?retour=")
+        key = ok.headers["location"].rsplit("=", 1)[1]
+        link_id = c.get(f"/api/banques/retour/{key}").json()["link_id"]            # lu une seule fois
+        assert c.get(f"/api/banques/retour/{key}").status_code == 404
         sync = c.post("/api/banques/comptes", json={"link_id": link_id,
                                                     "accounts": [{"uid": "u1", "account_id": "new"}]}).json()
         assert sync["added"] == 2
@@ -334,3 +344,28 @@ def test_balance_is_kept_when_history_fails(con, keypair):
     result = eb.sync(con, c, today=TODAY)
     assert result["errors"] and "toutes les périodes" in result["errors"][0]["error"]
     assert store.get_account(con, acc)["balance_cents"] == 1200 and store.get_account(con, acc)["balance_known"] == 1
+
+
+def test_absurd_bank_amounts_are_set_aside():
+    """Données d'un tiers : « 1e400 », « NaN », 17 chiffres… faisaient planter toute la synchronisation."""
+    for amount in ("1e400", "NaN", "Infinity", "-Infinity", "99999999999999999", "1e15", "0x10", "1_000", "", None):
+        t = {"status": "BOOK", "credit_debit_indicator": "DBIT", "booking_date": "2026-11-02",
+             "transaction_amount": {"amount": amount, "currency": "EUR"}, "remittance_information": ["X"]}
+        assert eb.to_row(t) is None, amount
+        assert eb.pick_balance([{"balance_type": "ITBD", "balance_amount": {"amount": amount}}], TODAY) is None, amount
+    ok = eb.to_row({"status": "BOOK", "credit_debit_indicator": "DBIT", "booking_date": "2026-11-02",
+                    "transaction_amount": {"amount": "1234567.89", "currency": "EUR"}, "remittance_information": ["X"]})
+    assert ok.amount_cents == -123456789
+    assert eb.bank_amount("12,5") == 12.5 and eb.bank_amount("+3.10") == 3.1
+
+
+def test_unexpected_bank_answer_does_not_break_the_sync(con, client, monkeypatch):
+    eb.start(con, client, "La Banque Postale", "FR")
+    state = con.execute("SELECT state FROM bank_links").fetchone()[0]
+    eb.complete(con, client, "code-ok", state)
+    eb.map_accounts(con, [{"uid": "u1", "account_id": "new"}])
+    monkeypatch.setattr(eb, "sync_account", lambda *args: 1 / 0)
+    result = eb.sync(con, client, today=TODAY)                     # pas d'exception : la banque passe en erreur
+    assert result["added"] == 0 and "inattendue" in result["errors"][0]["error"]
+    link = con.execute("SELECT status, last_error FROM bank_links").fetchone()
+    assert link["status"] == "erreur" and "ZeroDivision" not in link["last_error"]

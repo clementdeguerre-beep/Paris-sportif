@@ -22,6 +22,7 @@ renvoyée à l'interface.
 """
 from __future__ import annotations
 
+import logging
 import os
 import re
 import secrets
@@ -66,6 +67,12 @@ ACCOUNT_KIND = {"SVGS": "epargne", "CACC": "courant", "CARD": "courant", "TRAN":
 
 
 APP_ID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+AMOUNT_RE = re.compile(r"[+-]?\d{1,13}(?:[.,]\d{1,6})?")
+UNKNOWN_RETURN = ("Retour de la banque non reconnu (demande expirée ou déjà utilisée) : recommence depuis "
+                  "« Ajouter une banque » si la connexion n'apparaît pas.")
+
+
+log = logging.getLogger("patrimoine.banque")
 
 
 class BankError(Exception):
@@ -271,16 +278,33 @@ def start(con: sqlite3.Connection, client: Client, name: str, country: str, *, l
     return res["url"]
 
 
-def code_from_url(url: str) -> tuple[str, str]:
-    """Code et état lus dans l'adresse de retour collée par l'utilisateur."""
+def pending(con: sqlite3.Connection, state: str) -> bool:
+    """Une demande de connexion attend-elle ce « state » (jeton à usage unique tiré au hasard par start) ?"""
+    return bool(state) and con.execute("SELECT 1 FROM bank_links WHERE state = ?", (state,)).fetchone() is not None
+
+
+def finish(con: sqlite3.Connection, code: str, state: str, error: str = "", description: str = "",
+           client: Client | None = None) -> int:
+    """Retour de la banque, que le navigateur y soit renvoyé ou que l'adresse soit collée : ouvre la session et
+    renvoie le numéro du lien. N'importe quel site peut fabriquer une adresse de retour, avec le message de son
+    choix : le texte de la banque n'est repris que pour une demande en cours (« state » connu d'ici seulement)."""
+    if not pending(con, state):
+        raise BankError(UNKNOWN_RETURN)
+    if error:
+        raise BankError(f"La banque a refusé ou annulé l'autorisation : {(description or error)[:300]}")
+    if not code:
+        raise BankError("Retour de la banque sans code d'autorisation.")
+    return complete(con, client or client_for(con), code, state)
+
+
+def finish_pasted(con: sqlite3.Connection, url: str, client: Client | None = None) -> int:
+    """Adresse de retour collée par l'utilisateur quand la page de retour ne s'est pas affichée."""
     query = parse_qs(urlparse(url.strip()).query)
-    code, state = (query.get("code") or [""])[0], (query.get("state") or [""])[0]
-    if query.get("error"):
-        raise BankError("La banque a refusé ou annulé l'autorisation : "
-                        f"{(query.get('error_description') or query['error'])[0]}")
-    if not code or not state:
-        raise BankError("Cette adresse ne contient pas de code d'autorisation (paramètres code et state).")
-    return code, state
+    get = lambda key: (query.get(key) or [""])[0]               # noqa: E731
+    if not get("state") and not get("error"):
+        raise BankError("Cette adresse ne contient pas de code d'autorisation (paramètres code et state) : copie "
+                        "l'adresse complète de la page où la banque t'a renvoyé.")
+    return finish(con, get("code"), get("state"), get("error"), get("error_description"), client)
 
 
 def complete(con: sqlite3.Connection, client: Client, code: str, state: str) -> int:
@@ -354,15 +378,26 @@ def remove_link(con: sqlite3.Connection, link_id: int, client: Client | None = N
 
 
 # --------------------------------------------------------------------------- synchronisation
+def bank_amount(value) -> float | None:
+    """Montant envoyé par la banque (« 12.50 ») ; None s'il est illisible ou absurde. Les données d'un tiers ne
+    passent pas par float() tel quel : « 1e400 », « Infinity » ou « NaN » y deviennent des nombres que la suite
+    ne sait pas ranger (la synchronisation entière plantait), « 99999999999999999 » dépasse ce que la base stocke."""
+    text = str(value if value is not None else "").strip()
+    if not AMOUNT_RE.fullmatch(text):
+        return None
+    amount = float(text.replace(",", "."))
+    return amount if abs(amount) <= store.MAX_EUROS else None
+
+
 def to_row(t: dict) -> Row | None:
     """Opération Enable Banking -> ligne d'import (None si en attente, en devise ou illisible)."""
     if (t.get("status") or "BOOK").upper() != "BOOK":
         return None
     money = t.get("transaction_amount") or {}
-    try:
-        value = abs(float(str(money.get("amount", "")).replace(",", ".")))
-    except ValueError:
+    value = bank_amount(money.get("amount"))
+    if value is None:
         return None
+    value = abs(value)
     if (money.get("currency") or "EUR").upper() != "EUR":
         return None
     sign = -1 if (t.get("credit_debit_indicator") or "").upper() == "DBIT" else 1
@@ -390,10 +425,8 @@ def pick_balance(balances: list[dict], today: date) -> tuple[int, date] | None:
         b = by_type.get(kind)
         if not b:
             continue
-        money = b.get("balance_amount") or {}
-        try:
-            value = float(str(money.get("amount")).replace(",", "."))
-        except (TypeError, ValueError):
+        value = bank_amount((b.get("balance_amount") or {}).get("amount"))
+        if value is None:
             continue
         on = today
         if kind in ("CLBD", "CLAV", "OPBD") and b.get("reference_date"):
@@ -498,6 +531,12 @@ def sync(con: sqlite3.Connection, client: Client, *, link_id: int | None = None,
         except BankError as exc:
             con.execute("UPDATE bank_links SET status = 'erreur', last_error = ? WHERE id = ?", (str(exc), link["id"]))
             errors.append({"bank": link["aspsp_name"], "error": str(exc)})
+        except Exception as exc:             # réponse inattendue : cette banque passe en erreur, les autres continuent
+            con.rollback()
+            log.warning("synchronisation %s interrompue : %s", link["aspsp_name"], exc.__class__.__name__)
+            message = "Réponse inattendue de la banque : synchronisation interrompue. Réessaie plus tard."
+            con.execute("UPDATE bank_links SET status = 'erreur', last_error = ? WHERE id = ?", (message, link["id"]))
+            errors.append({"bank": link["aspsp_name"], "error": message})
         con.commit()
     return {"accounts": done, "errors": errors, "added": sum(a["added"] for a in done)}
 

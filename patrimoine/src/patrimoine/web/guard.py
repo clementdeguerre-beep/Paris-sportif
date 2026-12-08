@@ -103,6 +103,8 @@ class Guard:
         async def refuse(status: int, detail: str, **extra):
             await JSONResponse({"detail": detail, **extra}, status_code=status)(scope, receive, send_secure)
 
+        if not path.startswith("/"):        # « GET http://autre-site/api/… » : forme d'adresse jamais envoyée ici
+            return await refuse(400, "Requête refusée : adresse invalide.")
         if method not in SAFE_METHODS and cross_site(headers):
             return await refuse(403, "Requête refusée : elle ne vient pas de l'application Patrimoine.")
         if foreign_subrequest(headers):

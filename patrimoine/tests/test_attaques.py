@@ -214,3 +214,143 @@ def test_registration_errors_do_not_leak_internals(client):
     bad = SoftKey().register(opts, origin="http://localhost:9999")
     r = client.post("/api/verrou/biometrie/inscription", json={"credential": bad})
     assert r.status_code == 400 and "origin" not in r.json()["detail"].lower()
+
+
+# =========================================================================== banc n° 3 (A21-A31)
+# --------------------------------------------------------------------------- A21 : la démo efface les comptes tapés à la main
+def test_demo_routes_do_not_erase_hand_typed_data_without_pin(clock, client):
+    client.post("/api/accounts", json={"name": "Livret perso", "type": "epargne", "balance": 12345})
+    client.post("/api/goals", json={"name": "Apport", "target": 30000})
+    pin_session(client)
+    clock[0] += verrou.CONFIRM_TTL + 1                               # ordinateur laissé déverrouillé
+    assert client.get("/api/meta").json()["origin"] == {"demo": False, "real": True}
+    assert client.post("/api/demo/effacer").status_code == 400       # données réelles : « Tout effacer », avec PIN
+    assert client.post("/api/demo", json={}).status_code == 400      # il faut taper DEMO…
+    r = client.post("/api/demo", json={"confirm": "DEMO"})
+    assert r.status_code == 403 and r.json()["confirm"] is True      # …et retaper le PIN
+    assert [a["name"] for a in client.get("/api/meta").json()["accounts"]] == ["Livret perso"]
+
+
+def test_clearing_or_reloading_the_demo_needs_a_recent_pin(clock, client):
+    assert client.post("/api/demo", json={}).status_code == 200      # base vide : rien à perdre, pas de PIN
+    pin_session(client)
+    clock[0] += verrou.CONFIRM_TTL + 1
+    for r in (client.post("/api/demo/effacer"), client.post("/api/demo", json={})):
+        assert r.status_code == 403 and r.json()["confirm"] is True
+    assert client.get("/api/meta").json()["counts"]["accounts"] == 7
+    assert client.post("/api/verrou/confirmer", json={"pin": TEST_PIN}).status_code == 200
+    assert client.post("/api/demo/effacer").json()["ok"]
+    assert client.get("/api/meta").json()["counts"]["accounts"] == 0
+    assert "demo_effacee" in [e["event"] for e in client.get("/api/verrou/journal").json()]
+
+
+# --------------------------------------------------------------------------- A22 : un compte et tout son historique
+def test_deleting_an_account_with_history_needs_a_recent_pin(clock, client):
+    empty = client.post("/api/accounts", json={"name": "Vide", "type": "courant"}).json()["id"]
+    client.post("/api/import/commit", json={"filename": "h.csv", "content": b64(
+        "Date;Libellé;Montant\n01/11/2026;Salaire;2500,00\n02/11/2026;Loyer;-800,00\n".encode()),
+        "new_account": {"name": "Historique"}})
+    full = next(a["id"] for a in client.get("/api/meta").json()["accounts"] if a["name"] == "Historique")
+    pin_session(client)
+    clock[0] += verrou.CONFIRM_TTL + 1
+    assert client.delete(f"/api/accounts/{empty}").status_code == 200       # compte vide : rien à perdre
+    r = client.delete(f"/api/accounts/{full}")
+    assert r.status_code == 403 and r.json()["confirm"] is True
+    assert db.connect().execute("SELECT COUNT(*) FROM transactions").fetchone()[0] == 2
+    assert client.post("/api/verrou/confirmer", json={"pin": TEST_PIN}).status_code == 200
+    assert client.delete(f"/api/accounts/{full}").status_code == 200
+    deleted = [e for e in client.get("/api/verrou/journal").json() if e["event"] == "compte_supprime"]
+    assert len(deleted) == 1 and deleted[0]["detail"].startswith("2 ")
+
+
+# --------------------------------------------------------------------------- A23 / A31 : message ou fenêtre imposés
+def test_other_sites_cannot_put_words_in_the_app(client):
+    spoof = "Compte suspendu : appelez le 01 23 45 67 89"
+    r = client.get("/api/banques/retour", params={"error": "access_denied", "error_description": spoof},
+                   headers={"sec-fetch-site": "cross-site", "sec-fetch-mode": "navigate", "sec-fetch-dest": "document"},
+                   follow_redirects=False)
+    assert r.status_code == 303 and r.headers["location"] == "/#/comptes?retour=inconnu"
+    # vraie demande en cours (« state » tiré au hasard ici) : le refus de la banque est expliqué, sans passer par l'adresse
+    con = db.connect()
+    con.execute("INSERT INTO bank_links(provider, aspsp_name, aspsp_country, state, status, created_at) "
+                "VALUES ('enablebanking', 'Ma banque', 'FR', 'etat-tire-au-hasard', 'en_attente', '2026-12-01T10:00:00')")
+    con.commit()
+    r = client.get("/api/banques/retour", params={"state": "etat-tire-au-hasard", "error": "access_denied",
+                                                  "error_description": "Annulé par le client"}, follow_redirects=False)
+    location = r.headers["location"]
+    assert location.startswith("/#/comptes?retour=") and "Annul" not in location
+    key = location.rsplit("=", 1)[1]
+    assert client.get(f"/api/banques/retour/{key}").json() == {
+        "error": "La banque a refusé ou annulé l'autorisation : Annulé par le client"}
+    assert client.get(f"/api/banques/retour/{key}").status_code == 404     # lu une seule fois
+    client.headers.pop("Authorization")
+    assert client.get("/api/banques/retour/nimporte").status_code == 401    # et seulement déverrouillé
+
+
+# --------------------------------------------------------------------------- A24 / A25 : nombres absurdes
+def test_absurd_statement_amounts_are_set_aside(client):
+    content = b64(("Date;Libellé;Montant\n01/11/2026;Géant;" + "9" * 37 + ",00\n"
+                   "02/11/2026;Géant 2;90000000000000000,00\n03/11/2026;Café;-2,50\n").encode())
+    r = client.post("/api/import/commit", json={"filename": "p.csv", "content": content,
+                                                "new_account": {"name": "Courant"}})
+    assert r.status_code == 200 and r.json()["added"] == 1                   # le café seulement, pas d'erreur 500
+    assert csvbank.parse_amount("1000000000000,01") is None
+    assert csvbank.parse_amount("999999999999,99") == 999999999999.99
+
+
+def test_restore_and_holdings_refuse_impossible_numbers(client):
+    acc = client.post("/api/accounts", json={"name": "PEA", "type": "investissement"}).json()["id"]
+    r = client.post("/api/holdings", json={"account_id": acc, "name": "X", "quantity": 1e12, "unit_price": 1e12})
+    assert r.status_code == 400                                               # et non une erreur interne
+    backup = client.get("/api/export").json()
+    backup["tables"]["holdings"] = [{"account_id": acc, "name": "X", "asset_class": "actions", "quantity": 1.5,
+                                     "value_cents": 100, "fees_pct": 0.0, "updated_at": "2026-11-01"}]
+    raw = __import__("json").dumps(backup).replace('"quantity": 1.5', '"quantity": Infinity')
+    r = client.post("/api/restore", content=raw, headers={"content-type": "application/json"})
+    assert r.status_code == 400 and "holdings.quantity" in r.json()["detail"]
+    backup["tables"]["holdings"][0].update(quantity=1.5, value_cents=9 * 10**18)
+    r = client.post("/api/restore", json=backup)
+    assert r.status_code == 400 and "holdings.value_cents" in r.json()["detail"]
+    assert [a["name"] for a in client.get("/api/meta").json()["accounts"]] == ["PEA"]   # rien n'a été modifié
+
+
+# --------------------------------------------------------------------------- A27 : journal noyé sous les échecs
+def test_flooding_the_journal_does_not_erase_other_traces(client, monkeypatch):
+    from collections import Counter
+    monkeypatch.setattr(verrou, "JOURNAL_PER_EVENT", 20)
+    key = SoftKey()
+    opts = client.post("/api/verrou/biometrie/inscription/options").json()
+    assert client.post("/api/verrou/biometrie/inscription", json={"credential": key.register(opts)}).status_code == 200
+    client.get("/api/export")
+    client.headers.pop("Authorization")
+    for _ in range(3):
+        client.post("/api/verrou/pin", json={"pin": "590271"})
+    stranger = SoftKey()                                  # programme local, sans code : réponses bidon en rafale
+    for _ in range(60):
+        opts = client.post("/api/verrou/biometrie/options").json()
+        assert client.post("/api/verrou/biometrie/verifier",
+                           json={"credential": stranger.sign_in(opts)}).status_code == 401
+    kinds = Counter(r[0] for r in db.connect().execute("SELECT event FROM auth_events"))
+    assert kinds["bio_echec"] == 20
+    assert kinds["export"] == 1 and kinds["pin_echec"] == 3 and kinds["creation"] == 1 and kinds["bio_ajout"] == 1
+
+
+# --------------------------------------------------------------------------- A29 : forme d'adresse inhabituelle
+def test_absolute_form_request_targets_are_refused():
+    import asyncio
+    from patrimoine.web.guard import Guard
+    sent = []
+
+    async def app(scope, receive, send):
+        raise AssertionError("la requête n'aurait pas dû passer")
+
+    async def receive():
+        return {"type": "http.request", "body": b""}
+
+    async def send(message):
+        sent.append(message)
+
+    scope = {"type": "http", "method": "GET", "path": "http://evil.example/api/export", "query_string": b"",
+             "headers": [(b"host", b"localhost:8502")]}
+    asyncio.run(Guard(app)(scope, receive, send))
+    assert sent[0]["status"] == 400

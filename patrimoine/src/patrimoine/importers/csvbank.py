@@ -171,6 +171,7 @@ _DATE8 = re.compile(r"^(\d{4})(\d{2})(\d{2})$")
 # quantificateurs possessifs (*+, ?+) : pas de retour arrière, temps linéaire même sur une cellule piégée
 _NUMBERISH = re.compile(r"^[-+\u2212(]?+\s*+\d[\d\s\u00a0\u202f.,']*+\)?+\s*+-?+\s*+(?:€|EUR|EUROS?)?$", re.I)
 MAX_NUMBER_CHARS = 40          # au-delà, une cellule n'est pas un montant
+MAX_AMOUNT = 1e12              # ni au-delà de 1 000 milliards d'euros (relevé piégé : 40 chiffres)
 MAX_CELL_CHARS = 1000          # libellés compris : une cellule plus longue est tronquée
 
 
@@ -254,6 +255,8 @@ def parse_amount(text: str, decimal: str = ",") -> float | None:
     if not re.fullmatch(r"\d+(?:\.\d+)?", s):
         return None
     value = float(s)
+    if value > MAX_AMOUNT:
+        return None
     return -value if neg else value
 
 

@@ -892,10 +892,17 @@ async function renderAccounts() {
   ${d.imports.length ? `<section class="card"><div class="card-head"><h2>Derniers imports</h2></div><div class="table-wrap"><table class="table"><thead><tr><th>Fichier</th><th>Compte</th><th>Période</th><th class="r">Ajoutées</th><th class="r">Déjà présentes</th><th class="r">Date</th></tr></thead><tbody>
     ${d.imports.map((i) => `<tr><td>${icon("file", 15)} ${esc(i.filename || "—")}<div class="hint">${esc(i.format)}</div></td><td>${esc(i.account_name)}</td><td class="muted">${esc(shortDate(i.date_min))} → ${esc(shortDate(i.date_max))}</td><td class="r">${NF0.format(i.added)}</td><td class="r muted">${NF0.format(i.duplicates)}</td><td class="r muted">${esc(relTime(i.created_at))}</td></tr>`).join("")}
   </tbody></table></div></section>` : ""}`;
-  const params = state.params || new URLSearchParams();
-  if (params.get("banque_erreur")) toast(params.get("banque_erreur"), "error");
-  if (params.get("banque")) openBankMap(Number(params.get("banque")));
-  if (params.has("banque") || params.has("banque_erreur")) { history.replaceState(null, "", "#/comptes"); state.params = new URLSearchParams(); }
+  const back = (state.params || new URLSearchParams()).get("retour");
+  if (back) { history.replaceState(null, "", "#/comptes"); state.params = new URLSearchParams(); bankReturned(back); }
+}
+
+// retour de la banque : l'adresse ne porte qu'un numéro à usage unique ; le message ou le lien ouvert sont lus
+// sur le serveur. Un autre site peut ouvrir l'application, pas y faire afficher un texte ni une fenêtre de son choix.
+async function bankReturned(key) {
+  if (key === "inconnu") return toast("Retour de la banque non reconnu (demande expirée ou déjà utilisée) : recommence depuis « Ajouter une banque » si la connexion n'apparaît pas.", "error");
+  let r;
+  try { r = await api(`/api/banques/retour/${encodeURIComponent(key)}`); } catch { return; }   // déjà affiché ou expiré
+  if (r.error) toast(r.error, "error"); else await openBankMap(r.link_id);
 }
 
 // ---------------------------------------------------------------- connexion automatique (Enable Banking)
@@ -1724,7 +1731,7 @@ const ACTIONS = {
   },
   "delete-rule": async (el) => { const r = await api(`/api/rules/${el.dataset.id}`, { method: "DELETE" }); toast(`Règle supprimée · ${NF0.format(r.updated)} opération(s) reclassée(s)`); refresh(); },
   demo: async () => {
-    const has = state.meta.counts.transactions > 0;
+    const has = state.meta.origin?.real || state.meta.counts.transactions > 0 || state.meta.counts.accounts > 0;
     if (has && !(await confirmBox("Les données de démo <b>remplacent toutes tes données</b> (comptes, opérations, placements, objectifs). Exporte une sauvegarde avant si besoin.", { title: "Charger la démo", ok: "Remplacer par la démo", danger: true, typed: "DEMO" }))) return;
     const r = await api("/api/demo", { method: "POST", body: { confirm: has ? "DEMO" : "" } });
     toast(`Démo chargée : ${NF0.format(r.transactions)} opérations sur ${r.accounts} comptes`);

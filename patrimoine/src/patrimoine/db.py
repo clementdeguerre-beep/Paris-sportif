@@ -143,6 +143,7 @@ CREATE TABLE IF NOT EXISTS auth_events (         -- journal de sécurité (déve
     event  TEXT NOT NULL,
     detail TEXT NOT NULL DEFAULT ''
 );
+CREATE INDEX IF NOT EXISTS auth_events_par_type ON auth_events(event, id);
 CREATE TABLE IF NOT EXISTS auth_passkeys (       -- biométrie : clé publique seulement, rien de biométrique
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
     credential_id TEXT NOT NULL UNIQUE,              -- base64url

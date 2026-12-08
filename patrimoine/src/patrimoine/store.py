@@ -3,6 +3,7 @@ placements et objectifs."""
 from __future__ import annotations
 
 import json
+import math
 import re
 import sqlite3
 from bisect import bisect_left
@@ -57,6 +58,10 @@ def now_iso() -> str:
 
 def today() -> date:
     return date.today()
+
+
+MAX_EUROS = 1e12                  # 1 000 milliards d'euros : au-delà, ce n'est pas un montant
+MAX_CENTS = int(MAX_EUROS * 100)
 
 
 def euros(cents: int | None) -> float | None:
@@ -540,9 +545,11 @@ def set_budgets(con: sqlite3.Connection, budgets: dict[str, float | None]) -> di
 
 # --------------------------------------------------------------------------- placements
 def _holding_value(quantity: float | None, unit_price: float | None, value_cents: int | None) -> int:
-    if quantity is not None and unit_price is not None:
-        return int(round(quantity * unit_price * 100))
-    return int(value_cents or 0)
+    value = quantity * unit_price * 100 if quantity is not None and unit_price is not None else value_cents or 0
+    if not math.isfinite(value) or abs(value) > MAX_CENTS:
+        raise ValueError("Valeur de la ligne invraisemblable (plus de 1 000 milliards d'euros) : vérifie la quantité "
+                         "et le cours.")
+    return int(round(value))
 
 
 def list_holdings(con: sqlite3.Connection) -> list[dict]:
@@ -568,7 +575,7 @@ def save_holding(con: sqlite3.Connection, data: dict, holding_id: int | None = N
     value_cents = _holding_value(qty, price, cents(data.get("value")) if data.get("value") not in (None, "") else None)
     invested = data.get("invested")
     invested_cents = cents(invested) if invested not in (None, "") else (
-        int(round(qty * pru * 100)) if qty is not None and pru is not None else None)
+        _holding_value(qty, pru, None) if qty is not None and pru is not None else None)
     fees = float(data.get("fees_pct") or 0)
     values = (account_id, (data.get("name") or "").strip() or "Placement", (data.get("code") or "").strip().upper(),
               asset_class, qty, price, pru, value_cents, invested_cents, fees, now_iso())
@@ -675,12 +682,25 @@ def wipe(con: sqlite3.Connection, keep_settings: bool = False, commit: bool = Tr
 DEMO_FORMAT = "Données de démonstration"
 
 
+def has_data(con: sqlite3.Connection) -> bool:
+    """Y a-t-il quelque chose à perdre : comptes, objectifs, règles ou budgets (saisis, importés ou de démo) ?"""
+    return any(con.execute(f"SELECT 1 FROM {t} LIMIT 1").fetchone() for t in ("accounts", "goals", "rules", "budgets"))
+
+
 def data_origin(con: sqlite3.Connection) -> dict:
-    """Y a-t-il des données de démo, des données réelles ?"""
+    """Y a-t-il des données de démo, des données réelles ? Sans démo chargée, tout ce qui existe a été saisi ou
+    importé par l'utilisateur : ce sont des données réelles, même sans relevé ni banque (comptes tapés à la main)."""
     demo = con.execute("SELECT COUNT(*) FROM imports WHERE format = ?", (DEMO_FORMAT,)).fetchone()[0] > 0
     real = (con.execute("SELECT COUNT(*) FROM imports WHERE format != ?", (DEMO_FORMAT,)).fetchone()[0] > 0
-            or con.execute("SELECT COUNT(*) FROM bank_links").fetchone()[0] > 0)
+            or con.execute("SELECT COUNT(*) FROM bank_links").fetchone()[0] > 0
+            or (not demo and has_data(con)))
     return {"demo": demo, "real": real}
+
+
+def account_history(con: sqlite3.Connection, account_id: int) -> int:
+    """Opérations et lignes de placement d'un compte : ce que sa suppression effacerait pour de bon."""
+    return sum(con.execute(f"SELECT COUNT(*) FROM {t} WHERE account_id = ?", (account_id,)).fetchone()[0]
+               for t in ("transactions", "holdings"))
 
 
 BANK_SETTINGS = ("eb_app_id", "eb_redirect_url")     # réglés seulement par /api/banques/config
@@ -694,12 +714,16 @@ def _restorable_setting(key: str, raw: str) -> bool:
 
 
 def _check_value(table: str, column: str, kind: str, value) -> None:
+    """Type attendu, et nombres plausibles : ni infini ni NaN (le lecteur JSON les accepte), ni montant de plus
+    de 1 000 milliards d'euros."""
     kind = kind.upper()
-    ok = (value is None or (kind.startswith("INTEGER") and isinstance(value, int))
-          or (kind.startswith("REAL") and isinstance(value, (int, float)))
+    ok = (value is None or (kind.startswith("INTEGER") and isinstance(value, int)
+                            and abs(value) <= (MAX_CENTS if column.endswith("_cents") else 2**62))
+          or (kind.startswith("REAL") and isinstance(value, (int, float))
+              and math.isfinite(value) and abs(value) <= MAX_EUROS)
           or (kind.startswith("TEXT") and isinstance(value, str)))
     if not ok:
-        raise ValueError(f"Sauvegarde abîmée : valeur inattendue dans {table}.{column}.")
+        raise ValueError(f"Sauvegarde abîmée : valeur inattendue dans {table}.{column}. Rien n'a été modifié.")
 
 
 def restore_all(con: sqlite3.Connection, data: dict) -> dict:

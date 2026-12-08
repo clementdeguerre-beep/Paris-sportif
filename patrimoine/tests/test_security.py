@@ -161,6 +161,7 @@ def test_bank_addresses_must_be_https(monkeypatch, con):
 
 def test_bank_return_page_needs_no_unlock_but_a_valid_state(anon):
     r = anon.get("/api/banques/retour", params={"code": "x", "state": "invente"}, follow_redirects=False)
-    assert r.status_code == 303 and "banque_erreur=" in r.headers["location"]
+    assert r.status_code == 303 and r.headers["location"] == "/#/comptes?retour=inconnu"
+    assert anon.get("/api/banques/retour/nimporte").status_code == 401           # le résultat : déverrouillé
     r = anon.post("/api/banques/retour", json={"url": "https://localhost:8502/api/banques/retour?code=x&state=y"})
     assert r.status_code == 401                                                  # coller l'adresse : déverrouillé

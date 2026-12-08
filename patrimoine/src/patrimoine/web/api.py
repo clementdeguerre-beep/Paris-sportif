@@ -9,13 +9,14 @@ import binascii
 import json
 import logging
 import os
+import secrets
 import subprocess
 import threading
+import time
 from contextlib import asynccontextmanager
 from datetime import date
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
 
 from typing import Annotated
 
@@ -314,11 +315,19 @@ def patch_account(account_id: int, body: AccountIn, con=Depends(get_con)) -> dic
 
 
 @app.delete("/api/accounts/{account_id}")
-def remove_account(account_id: int, con=Depends(get_con)) -> dict:
+def remove_account(account_id: int, s=Depends(current_session), con=Depends(get_con)) -> dict:
+    """Un compte qui a un historique (opérations, lignes de placement) part avec lui, pour de bon : comme pour
+    « Tout effacer », le PIN doit avoir été tapé il y a peu. Un compte vide se supprime librement."""
     try:
+        history = store.account_history(con, account_id)
+        if history:
+            verrou.require_confirmed(s)
         store.delete_account(con, account_id)
     except KeyError as exc:
         raise bad(exc) from exc
+    if history:
+        verrou.log_event(con, "compte_supprime", f"{history} opération{'s' if history > 1 else ''} ou ligne"
+                                                 f"{'s' if history > 1 else ''}")
     return {"ok": True}
 
 
@@ -534,9 +543,10 @@ class DemoIn(BaseModel):
 
 @app.post("/api/demo")
 def load_demo(body: DemoIn, s=Depends(current_session), con=Depends(get_con)) -> dict:
-    """La démo remplace toutes les données : confirmation obligatoire dès qu'il y a des données réelles."""
-    if store.data_origin(con)["real"]:
-        if body.confirm != "DEMO":
+    """La démo remplace toutes les données : dès qu'il y en a (même seulement saisies à la main), le PIN doit avoir
+    été tapé il y a peu ; s'il s'agit de données réelles, il faut en plus taper DEMO."""
+    if store.has_data(con):
+        if store.data_origin(con)["real"] and body.confirm != "DEMO":
             raise HTTPException(400, "Des données réelles existent : la démo les remplacerait. Confirmation manquante.")
         verrou.require_confirmed(s)
         verrou.log_event(con, "demo")
@@ -558,11 +568,15 @@ def wipe(body: WipeIn, _s=Depends(confirmed), con=Depends(get_con)) -> dict:
 
 
 @app.post("/api/demo/effacer")
-def clear_demo(con=Depends(get_con)) -> dict:
-    origin = store.data_origin(con)
-    if origin["real"]:
-        raise HTTPException(400, "Des données réelles (relevés ou banques connectées) existent déjà : utilise « Tout "
-                                 "effacer » dans Réglages si tu veux vraiment repartir de zéro.")
+def clear_demo(s=Depends(current_session), con=Depends(get_con)) -> dict:
+    """Efface la démo. Refusé s'il y a des données réelles (relevés, banques, ou comptes saisis à la main sans
+    démo) : « Tout effacer » sert à ça. Comme tout effacement, le PIN doit avoir été tapé il y a peu."""
+    if store.data_origin(con)["real"]:
+        raise HTTPException(400, "Des données réelles (relevés, banques connectées ou comptes saisis à la main) "
+                                 "existent : utilise « Tout effacer » dans Réglages si tu veux vraiment repartir de zéro.")
+    if store.has_data(con):
+        verrou.require_confirmed(s)
+        verrou.log_event(con, "demo_effacee")
     store.wipe(con, keep_settings=True)
     return {"ok": True}
 
@@ -646,20 +660,49 @@ def bank_connect(body: BankConnectIn, con=Depends(get_con)) -> dict:
     return {"url": url}
 
 
+# résultat d'un retour de la banque, gardé ici et lu une seule fois par l'interface déverrouillée
+_bank_returns: dict[str, tuple[float, dict]] = {}
+_bank_returns_lock = threading.Lock()
+BANK_RETURN_TTL = 900
+
+
+def _keep_bank_return(result: dict) -> str:
+    key = secrets.token_urlsafe(16)
+    t = time.monotonic()
+    with _bank_returns_lock:
+        for old in [k for k, (at, _) in _bank_returns.items() if t - at > BANK_RETURN_TTL]:
+            del _bank_returns[old]
+        while len(_bank_returns) >= 20:
+            _bank_returns.pop(next(iter(_bank_returns)))
+        _bank_returns[key] = (t, result)
+    return key
+
+
 @app.get("/api/banques/retour")
 def bank_return(code: Annotated[str, Query(max_length=2048)] = "", state: Annotated[str, Query(max_length=200)] = "",
                 error: Annotated[str, Query(max_length=200)] = "",
                 error_description: Annotated[str, Query(max_length=500)] = "", con=Depends(get_con)):
-    """Adresse de retour déclarée chez Enable Banking : la banque y renvoie après l'identification."""
+    """Adresse de retour déclarée chez Enable Banking : la banque y renvoie après l'identification. Elle s'ouvre
+    avant le déverrouillage, donc n'importe quel site peut y envoyer le navigateur : sans demande en cours (« state »
+    tiré au hasard ici), message fixe. Sinon, le résultat reste sur le serveur et l'adresse n'emporte qu'un numéro
+    à usage unique : aucun texte ni numéro de lien choisi par un tiers n'arrive dans l'interface."""
+    if not eb.pending(con, state):
+        return RedirectResponse("/#/comptes?retour=inconnu", status_code=303)
     try:
-        if error:
-            raise eb.BankError(f"La banque a refusé ou annulé l'autorisation : {error_description or error}")
-        if not code or not state:
-            raise eb.BankError("Retour de la banque sans code d'autorisation.")
-        link_id = eb.complete(con, eb.client_for(con), code, state)
+        result = {"link_id": eb.finish(con, code, state, error, error_description)}
     except eb.BankError as exc:
-        return RedirectResponse(f"/#/comptes?banque_erreur={quote(str(exc))}", status_code=303)
-    return RedirectResponse(f"/#/comptes?banque={link_id}", status_code=303)
+        result = {"error": str(exc)}
+    return RedirectResponse(f"/#/comptes?retour={_keep_bank_return(result)}", status_code=303)
+
+
+@app.get("/api/banques/retour/{key}")
+def bank_return_result(key: str) -> dict:
+    """Résultat d'un retour de la banque (lien ouvert ou refus expliqué), lu une seule fois après déverrouillage."""
+    with _bank_returns_lock:
+        item = _bank_returns.pop(key, None)
+    if item is None or time.monotonic() - item[0] > BANK_RETURN_TTL:
+        raise HTTPException(404, "Ce retour de la banque a déjà été affiché ou a expiré.")
+    return item[1]
 
 
 class BankPasteIn(BaseModel):
@@ -670,8 +713,7 @@ class BankPasteIn(BaseModel):
 def bank_return_pasted(body: BankPasteIn, con=Depends(get_con)) -> dict:
     """Quand la page de retour ne s'affiche pas : l'utilisateur colle l'adresse où la banque l'a renvoyé."""
     try:
-        code, state = eb.code_from_url(body.url)
-        return {"link_id": eb.complete(con, eb.client_for(con), code, state)}
+        return {"link_id": eb.finish_pasted(con, body.url)}
     except eb.BankError as exc:
         raise _bank(exc) from exc
 

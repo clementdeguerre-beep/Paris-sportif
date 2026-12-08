@@ -49,7 +49,7 @@ RECOVERY_LENGTH = 16                              # 31^16 ≈ 2^79 combinaisons
 RP_ID = "localhost"                               # la biométrie n'existe que sur http://localhost:<port>
 RP_NAME = "Patrimoine"
 SETUP_CONFIRM_TTL = 600                           # juste après la création du PIN : le temps d'activer la biométrie
-JOURNAL_MAX = 1000                                # événements de sécurité gardés
+JOURNAL_PER_EVENT = 200                           # lignes gardées par type d'événement de sécurité
 
 
 def _confirm_ttl() -> int:
@@ -178,6 +178,8 @@ EVENTS = {
     "restauration": "Sauvegarde restaurée",
     "effacement": "Toutes les données effacées",
     "demo": "Données remplacées par la démonstration",
+    "demo_effacee": "Données de démonstration effacées",
+    "compte_supprime": "Compte supprimé avec son historique",
     "banque_config": "Connexion Enable Banking configurée",
     "banque_oubli": "Connexion Enable Banking supprimée",
 }
@@ -186,10 +188,16 @@ FAILURES = ("pin_echec", "secours_echec", "bio_echec")
 
 
 def log_event(con: sqlite3.Connection, event: str, detail: str = "") -> None:
-    """Trace d'une action sensible (jamais de code, de jeton ni de donnée bancaire)."""
+    """Trace d'une action sensible (jamais de code, de jeton ni de donnée bancaire).
+
+    Chaque type d'événement garde ses JOURNAL_PER_EVENT dernières lignes (le journal reste borné : quelques
+    milliers de lignes au plus). Une rafale d'échecs, que n'importe quel programme de l'ordinateur peut provoquer
+    sans déverrouiller (réponses biométriques bidon), ne chasse donc que des échecs du même type : jamais la trace
+    d'un export, d'un effacement, d'un changement de PIN ni des essais de PIN ratés."""
     con.execute("INSERT INTO auth_events(at, event, detail) VALUES (?, ?, ?)",
                 (datetime.now().isoformat(timespec="seconds"), event, (detail or "")[:200]))
-    con.execute("DELETE FROM auth_events WHERE id <= (SELECT MAX(id) FROM auth_events) - ?", (JOURNAL_MAX,))
+    con.execute("DELETE FROM auth_events WHERE event = ? AND id <= "
+                "(SELECT MAX(id) FROM auth_events WHERE event = ?) - ?", (event, event, JOURNAL_PER_EVENT))
     con.commit()
 
 
