@@ -316,8 +316,8 @@ def patch_account(account_id: int, body: AccountIn, con=Depends(get_con)) -> dic
 
 @app.delete("/api/accounts/{account_id}")
 def remove_account(account_id: int, s=Depends(current_session), con=Depends(get_con)) -> dict:
-    """Un compte qui a un historique (opérations, lignes de placement) part avec lui, pour de bon : comme pour
-    « Tout effacer », le PIN doit avoir été tapé il y a peu. Un compte vide se supprime librement."""
+    """Un compte qui a un historique (opérations, lignes de placement, soldes enregistrés) part avec lui, pour de
+    bon : comme pour « Tout effacer », le PIN doit avoir été tapé il y a peu. Un compte vide se supprime librement."""
     try:
         history = store.account_history(con, account_id)
         if history:
@@ -326,8 +326,8 @@ def remove_account(account_id: int, s=Depends(current_session), con=Depends(get_
     except KeyError as exc:
         raise bad(exc) from exc
     if history:
-        verrou.log_event(con, "compte_supprime", f"{history} opération{'s' if history > 1 else ''} ou ligne"
-                                                 f"{'s' if history > 1 else ''}")
+        verrou.log_event(con, "compte_supprime", f"{history} élément{'s' if history > 1 else ''} d'historique "
+                                                 "(opérations, placements, soldes)")
     return {"ok": True}
 
 

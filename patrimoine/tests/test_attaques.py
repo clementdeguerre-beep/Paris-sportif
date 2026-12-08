@@ -247,6 +247,7 @@ def test_clearing_or_reloading_the_demo_needs_a_recent_pin(clock, client):
 # --------------------------------------------------------------------------- A22 : un compte et tout son historique
 def test_deleting_an_account_with_history_needs_a_recent_pin(clock, client):
     empty = client.post("/api/accounts", json={"name": "Vide", "type": "courant"}).json()["id"]
+    livret = client.post("/api/accounts", json={"name": "Livret", "type": "epargne", "balance": 5000}).json()["id"]
     client.post("/api/import/commit", json={"filename": "h.csv", "content": b64(
         "Date;Libellé;Montant\n01/11/2026;Salaire;2500,00\n02/11/2026;Loyer;-800,00\n".encode()),
         "new_account": {"name": "Historique"}})
@@ -254,13 +255,18 @@ def test_deleting_an_account_with_history_needs_a_recent_pin(clock, client):
     pin_session(client)
     clock[0] += verrou.CONFIRM_TTL + 1
     assert client.delete(f"/api/accounts/{empty}").status_code == 200       # compte vide : rien à perdre
-    r = client.delete(f"/api/accounts/{full}")
-    assert r.status_code == 403 and r.json()["confirm"] is True
-    assert db.connect().execute("SELECT COUNT(*) FROM transactions").fetchone()[0] == 2
+    for account in (full, livret):          # opérations importées, ou soldes tapés à la main : tout son historique
+        r = client.delete(f"/api/accounts/{account}")
+        assert r.status_code == 403 and r.json()["confirm"] is True
+    con = db.connect()
+    assert con.execute("SELECT COUNT(*) FROM transactions").fetchone()[0] == 2
+    assert con.execute("SELECT COUNT(*) FROM valuations WHERE account_id = ?", (livret,)).fetchone()[0] == 1
     assert client.post("/api/verrou/confirmer", json={"pin": TEST_PIN}).status_code == 200
     assert client.delete(f"/api/accounts/{full}").status_code == 200
-    deleted = [e for e in client.get("/api/verrou/journal").json() if e["event"] == "compte_supprime"]
-    assert len(deleted) == 1 and deleted[0]["detail"].startswith("2 ")
+    assert client.delete(f"/api/accounts/{livret}").status_code == 200
+    deleted = [e["detail"] for e in client.get("/api/verrou/journal").json() if e["event"] == "compte_supprime"]
+    assert sorted(deleted) == ["1 élément d'historique (opérations, placements, soldes)",
+                               "2 éléments d'historique (opérations, placements, soldes)"]
 
 
 # --------------------------------------------------------------------------- A23 / A31 : message ou fenêtre imposés

@@ -70,7 +70,7 @@ toute donnée sans déverrouillage, pas seulement l'écran.
   sécurité** (déverrouillages, codes ratés, blocages, exports…). Après des essais ratés, l'application
   te prévient à l'ouverture suivante.
 - **Actions sensibles reconfirmées** : exporter ou restaurer une sauvegarde, tout effacer (y compris
-  effacer ou recharger la démo, et supprimer un compte qui a des opérations), changer la connexion
+  effacer ou recharger la démo, et supprimer un compte qui a un historique), changer la connexion
   bancaire, ajouter ou retirer la biométrie, ou retarder le verrouillage redemandent le PIN (ou la
   biométrie) s'il a été tapé il y a plus de 5 minutes. Quelqu'un qui trouve l'application ouverte ne
   peut donc ni emporter ou effacer tes données d'un clic, ni ajouter son propre téléphone.

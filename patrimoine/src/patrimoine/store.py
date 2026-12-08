@@ -698,9 +698,10 @@ def data_origin(con: sqlite3.Connection) -> dict:
 
 
 def account_history(con: sqlite3.Connection, account_id: int) -> int:
-    """Opérations et lignes de placement d'un compte : ce que sa suppression effacerait pour de bon."""
+    """Opérations, lignes de placement et soldes enregistrés d'un compte : ce que sa suppression effacerait pour de
+    bon. Un compte suivi à la main (livret dont on tape le solde) n'a que ses soldes : c'est tout son historique."""
     return sum(con.execute(f"SELECT COUNT(*) FROM {t} WHERE account_id = ?", (account_id,)).fetchone()[0]
-               for t in ("transactions", "holdings"))
+               for t in ("transactions", "holdings", "valuations"))
 
 
 BANK_SETTINGS = ("eb_app_id", "eb_redirect_url")     # réglés seulement par /api/banques/config
