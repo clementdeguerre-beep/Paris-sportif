@@ -274,6 +274,40 @@ def test_interrupted_conversion_is_finished_at_the_next_unlock(anon, home):
     assert "coffre_recree" not in [e["event"] for e in anon.get("/api/verrou/journal").json()]
 
 
+def test_plaintext_left_by_a_conversion_is_erased_at_the_next_unlock(anon, home, monkeypatch):
+    """Coupure (ou erreur) entre l'écriture du fichier chiffré et la suppression de la base en clair : celle-ci ne
+    doit pas rester sur le disque pour toujours."""
+    legacy_install(home)
+
+    def cut(*_):
+        raise OSError("coupure de courant simulée")
+
+    with monkeypatch.context() as m:                                  # (ne défait que ce remplacement)
+        m.setattr(coffre, "remove_legacy", cut)
+        unlock(anon)                                                   # conversion faite, suppression ratée
+    assert {"patrimoine.coffre", "patrimoine.sqlite", ".ancienne-base-a-effacer"} <= files(home)
+    restart()
+    unlock(anon)
+    assert {"patrimoine.sqlite", "patrimoine.sqlite-wal", ".ancienne-base-a-effacer"}.isdisjoint(files(home))
+    assert db.connect().execute("SELECT name FROM accounts").fetchone()[0] == SECRET_LABEL
+
+
+def test_plaintext_found_next_to_the_vault_is_neither_read_nor_erased(client, home):
+    """Base en clair apparue à côté du coffre sans conversion en cours (retour à une ancienne version, fichier
+    déposé par un autre programme) : jamais adoptée, et pas effacée (elle peut contenir des saisies à garder)."""
+    add_secret_account(client)
+    restart()
+    other = sqlite3.connect(home / "patrimoine.sqlite")
+    other.executescript(db.SCHEMA_DATA)
+    other.execute("INSERT INTO accounts(name, institution, type, balance_cents, balance_date, created_at) "
+                  "VALUES ('COMPTE DEPOSE', 'x', 'courant', 1, '2026-11-01', '2026-11-01')")
+    other.commit()
+    other.close()
+    unlock(client)
+    names = [a["name"] for a in client.get("/api/meta").json()["accounts"]]
+    assert names == [SECRET_LABEL] and "patrimoine.sqlite" in files(home)
+
+
 def test_first_pin_on_a_previous_version_without_lock_imports_its_data(anon, home):
     legacy_install(home)
     con = sqlite3.connect(home / "patrimoine.sqlite")

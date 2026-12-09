@@ -101,7 +101,8 @@ demande un nouveau PIN à la prochaine ouverture, et tu peux restaurer une sauve
   Une modification du fichier est détectée, il n'est jamais lu de travers.
 - Après le premier déverrouillage, les données vivent dans la mémoire de l'application, et chaque
   changement est réécrit chiffré sur le disque aussitôt (fichier temporaire, puis remplacement).
-- La première ouverture après la mise à jour chiffre l'ancienne base (en clair) et la supprime ; un
+- La première ouverture après la mise à jour chiffre l'ancienne base (en clair) et la supprime (après
+  une coupure au mauvais moment, la suppression est refaite au déverrouillage suivant) ; un
   **nouveau code de secours** est alors affiché une fois (l'ancien ne peut pas servir de clé).
 - Les commandes `patrimoine import | demo | export | info` demandent le PIN dans le terminal. Pendant
   que l'application tourne déverrouillée, elle seule tient les données : fais-le depuis
@@ -115,8 +116,15 @@ Limites à connaître :
   programme qui a la main sur ta session Linux pourrait les y lire. Ferme ou verrouille ta session
   ChromeOS quand tu t'éloignes.
 - Quelqu'un qui copierait `patrimoine.coffre` **et** `verrou.sqlite` pourrait essayer tous les PIN
-  hors de l'application : chaque essai coûte un calcul argon2id volontairement lent, mais un PIN
-  n'a qu'un million de valeurs. Le code de secours, lui, ne se devine pas.
+  hors de l'application, sans limite d'essais : chaque essai coûte un calcul argon2id volontairement
+  lent, mais un PIN n'a qu'un million de valeurs (mesuré : environ un jour et demi pour les essayer
+  tous sur un ordinateur à 4 cœurs, quelques heures sur un gros serveur). Le code de secours, lui,
+  ne se devine pas.
+- Changer de PIN ne change pas la clé des données : une **ancienne copie** de `verrou.sqlite` et
+  l'ancien PIN ouvriraient encore le fichier chiffré, même plus récent. Si tu crains qu'on ait copié
+  tes fichiers et vu ton ancien code : exporte une sauvegarde, arrête l'application, lance
+  `patrimoine verrou reinitialiser`, choisis un nouveau PIN (nouvelle clé), puis **Restaurer une
+  sauvegarde**.
 - Un programme de ta session peut toujours **effacer** les fichiers ou remettre une ancienne version
   du fichier chiffré (il ne peut pas le lire ni le modifier sans que ça se voie).
 - L'ancienne base en clair est supprimée, mais le disque peut en garder des traces jusqu'à ce que la

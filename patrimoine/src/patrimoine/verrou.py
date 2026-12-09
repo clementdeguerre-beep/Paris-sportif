@@ -546,6 +546,10 @@ def _open_vault(con: sqlite3.Connection, key: bytes) -> None:
             return
         if coffre.exists():
             coffre.open(key)
+            # base en clair déjà chiffrée lors d'une conversion, mais pas supprimée (coupure, erreur) : on termine.
+            # Une base en clair sans ce repère (retour à une ancienne version…) n'est ni lue ni effacée.
+            if coffre.legacy_left_behind():
+                _forget_legacy()
             return
         legacy = coffre.legacy_path()
         had_legacy = legacy.exists()

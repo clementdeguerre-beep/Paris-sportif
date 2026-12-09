@@ -72,6 +72,16 @@ def legacy_path() -> Path:
     return config.data_dir() / "patrimoine.sqlite"
 
 
+def _legacy_pending_path() -> Path:
+    """Repère posé juste avant de chiffrer la base en clair, retiré avec elle : s'il reste, cette base est déjà dans
+    le coffre mais n'a pas pu être supprimée (arrêt brutal, erreur), et le sera au prochain déverrouillage."""
+    return config.data_dir() / ".ancienne-base-a-effacer"
+
+
+def legacy_left_behind() -> bool:
+    return _legacy_pending_path().exists()
+
+
 def _lock_path() -> Path:
     return config.data_dir() / ".coffre.verrou"
 
@@ -257,6 +267,11 @@ def create(k: bytes, plain: Path | None = None) -> None:
     """Nouveau coffre (création du PIN) : vide, ou rempli avec la base en clair d'une version précédente."""
     with _state:
         close()
+        if plain is not None and plain.exists():
+            _prepare_dir()
+            _write(b"", _legacy_pending_path())   # avant le fichier chiffré : la suppression sera refaite au besoin
+        else:
+            _legacy_pending_path().unlink(missing_ok=True)
 
         def fill(anchor: sqlite3.Connection) -> None:
             if plain is not None and plain.exists():
@@ -315,17 +330,18 @@ def destroy() -> None:
         close()
         lock_file = _acquire_file_lock()
         try:
-            for p in (path(), path().with_name(path().name + ".tmp")):
+            for p in (path(), path().with_name(path().name + ".tmp"), _legacy_pending_path()):
                 p.unlink(missing_ok=True)
         finally:
             lock_file.close()
 
 
 def remove_legacy() -> None:
-    """Supprime l'ancienne base en clair (et ses fichiers -wal / -shm) une fois ses données dans le coffre."""
+    """Supprime l'ancienne base en clair (et ses fichiers -wal / -shm) une fois ses données dans le coffre, puis le
+    repère posé avant sa conversion."""
     base = legacy_path()
     for p in (base, base.with_name(base.name + "-wal"), base.with_name(base.name + "-shm"),
-              base.with_name(base.name + "-journal")):
+              base.with_name(base.name + "-journal"), _legacy_pending_path()):   # le repère en dernier
         p.unlink(missing_ok=True)
 
 
