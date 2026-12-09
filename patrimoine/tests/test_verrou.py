@@ -101,15 +101,23 @@ def test_first_launch_asks_for_a_pin(anon):
     assert anon.post("/api/verrou/creer", json={"pin": OTHER_PIN, "confirmation": OTHER_PIN}).status_code == 409
 
 
-def test_pin_and_recovery_code_are_only_stored_as_argon2id_hashes(anon):
+def test_pin_and_recovery_code_are_never_stored(anon):
+    """Ni le PIN ni le code de secours : seulement la clé des données, enveloppée par une clé dérivée de chacun."""
     code = unlock(anon)["recovery_code"]
-    row = db.connect().execute("SELECT * FROM auth_lock").fetchone()
-    assert row["pin_hash"].startswith("$argon2id$") and row["recovery_hash"].startswith("$argon2id$")
+    row = db.connect_auth().execute("SELECT * FROM auth_lock").fetchone()
+    assert row["pin_hash"] is None and row["recovery_hash"] is None
+    for slot in (row["pin_slot"], row["recovery_slot"]):
+        d = json.loads(slot)
+        assert d["kdf"] == "argon2id" and len(base64.b64decode(d["salt"])) == 16
+    assert json.loads(row["pin_slot"])["salt"] != json.loads(row["recovery_slot"])["salt"]
     dump = json.dumps(dict(row))
     assert TEST_PIN not in dump and verrou.normalize_recovery(code) not in dump and code not in dump
-    real = verrou.make_hasher()                       # réglage de production (les tests en utilisent un allégé)
+    from patrimoine import coffre
+    assert base64.b64encode(coffre.key()).decode() not in dump
+    # réglage de production (les tests en utilisent un allégé) : 128 Mio, 3 passes, 4 fils
+    assert verrou.KDF_DEFAULT == {"t": 3, "m": 128 * 1024, "p": 4}
+    real = verrou.make_hasher()                       # empreintes des versions précédentes (conversion)
     assert real.time_cost >= 3 and real.memory_cost >= 64 * 1024 and real.type.name == "ID"
-    assert "m=65536,t=3,p=4" in real.hash("x")
 
 
 # --------------------------------------------------------------------------- déverrouillage et blocages
@@ -174,12 +182,12 @@ def test_failures_survive_a_restart(anon):
 
 
 def test_parallel_guesses_are_counted_one_by_one(home):
-    con = db.connect()
+    con = db.connect_auth()
     verrou.setup(con, TEST_PIN, TEST_PIN)
     results = []
 
     def guess():
-        c = db.connect()
+        c = db.connect_auth()
         try:
             verrou.unlock_pin(c, WRONG_PIN)
             results.append(200)

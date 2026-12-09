@@ -1,4 +1,9 @@
-"""Base SQLite (un seul fichier, dans le dossier de données de l'utilisateur).
+"""Bases SQLite, dans le dossier de données de l'utilisateur.
+
+- Données financières : chiffrées sur le disque (coffre.py), ouvertes en mémoire après le déverrouillage.
+- Verrou (verrou.sqlite, en clair) : ce qu'il faut lire AVANT de déverrouiller (empreintes, clés de données
+  enveloppées par le PIN et le code de secours, clés publiques biométriques, journal de sécurité). Aucune donnée
+  financière n'y figure.
 
 Les montants sont stockés en centimes (entiers) : pas d'erreurs d'arrondi en additionnant
 des milliers d'opérations.
@@ -7,11 +12,12 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import threading
 from pathlib import Path
 
-from patrimoine import config
+from patrimoine import coffre, config
 
-SCHEMA = """
+SCHEMA_DATA = """
 CREATE TABLE IF NOT EXISTS settings (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL                       -- JSON
@@ -120,11 +126,20 @@ CREATE TABLE IF NOT EXISTS goals (
     monthly_cents INTEGER NOT NULL DEFAULT 0,
     created_at    TEXT NOT NULL
 );
--- verrouillage de l'interface (voir verrou.py) : jamais sauvegardé, restauré ni effacé avec les données
+CREATE TABLE IF NOT EXISTS bank_secret (          -- clé privée Enable Banking : dans le coffre, jamais exportée
+    id          INTEGER PRIMARY KEY CHECK (id = 1),
+    private_key TEXT NOT NULL
+);
+"""
+
+# verrouillage de l'interface (voir verrou.py) : jamais sauvegardé, restauré ni effacé avec les données
+SCHEMA_AUTH = """
 CREATE TABLE IF NOT EXISTS auth_lock (
     id                     INTEGER PRIMARY KEY CHECK (id = 1),
-    pin_hash               TEXT,                     -- empreinte argon2id, jamais le code
-    recovery_hash          TEXT,                     -- empreinte argon2id du code de secours
+    pin_hash               TEXT,                     -- (versions précédentes) empreinte argon2id du PIN
+    recovery_hash          TEXT,                     -- (versions précédentes) empreinte du code de secours
+    pin_slot               TEXT,                     -- clé des données enveloppée par une clé tirée du PIN
+    recovery_slot          TEXT,                     -- la même, enveloppée par une clé tirée du code de secours
     pin_failures           INTEGER NOT NULL DEFAULT 0,
     pin_blocked_until      REAL NOT NULL DEFAULT 0,  -- horodatage (secondes)
     recovery_failures      INTEGER NOT NULL DEFAULT 0,
@@ -163,34 +178,83 @@ BACKUP_TABLES = [t for t in TABLES if not t.startswith("bank_")]
 # les tables auth_* (verrou) ne figurent dans aucune de ces listes : ni exportées, ni restaurées, ni effacées
 
 
-def connect_readonly(path: Path | str | None = None) -> sqlite3.Connection:
-    """Connexion en lecture seule pour les pages qui ne font que lire (moindre privilège : une éventuelle
-    injection n'y pourrait rien écrire). La base est créée au besoin par une connexion normale."""
-    path = Path(path) if path else config.db_path()
+def auth_path() -> Path:
+    return config.data_dir() / "verrou.sqlite"
+
+
+_auth_init = threading.Lock()
+
+
+def _init_auth() -> None:
+    """Crée verrou.sqlite ; reprend le verrou d'une version précédente (tables auth_* de l'ancienne base)."""
+    target = auth_path()
+    tmp = target.with_name(target.name + ".tmp")
+    tmp.unlink(missing_ok=True)
+    con = sqlite3.connect(tmp)
+    try:
+        con.executescript(SCHEMA_AUTH)
+        old = coffre.legacy_path()
+        if old.exists():
+            con.execute("ATTACH DATABASE ? AS ancienne", (str(old),))
+            for table in ("auth_lock", "auth_events", "auth_passkeys"):
+                if not con.execute("SELECT 1 FROM ancienne.sqlite_master WHERE type = 'table' AND name = ?",
+                                   (table,)).fetchone():
+                    continue
+                cols = [r[1] for r in con.execute(f"PRAGMA ancienne.table_info({table})")]
+                keep = [c for c in cols if c in {r[1] for r in con.execute(f"PRAGMA main.table_info({table})")}]
+                names = ", ".join(keep)                      # noms lus dans les deux schémas, jamais saisis
+                con.execute(f"INSERT INTO main.{table}({names}) SELECT {names} FROM ancienne.{table}")
+            con.commit()
+            con.execute("DETACH DATABASE ancienne")
+        con.commit()
+    finally:
+        con.close()
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, target)
+
+
+def connect_auth() -> sqlite3.Connection:
+    """Base du verrou (en clair, lisible par soi seul) : lue avant le déverrouillage."""
+    path = auth_path()
     if not path.exists():
-        connect(path).close()
-    con = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, check_same_thread=False, timeout=10)
+        coffre._prepare_dir()
+        with _auth_init:
+            if not path.exists():
+                _init_auth()
+    con = sqlite3.connect(path, check_same_thread=False, timeout=10)
     con.row_factory = sqlite3.Row
+    con.execute("PRAGMA journal_mode = WAL")
+    con.executescript(SCHEMA_AUTH)
+    return con
+
+
+def _attach_auth(con: sqlite3.Connection, readonly: bool) -> None:
+    """Le journal de sécurité reste joignable depuis une connexion aux données (verrou.log_event) : les tables
+    auth_* n'existent pas dans le coffre, leurs noms désignent donc celles de verrou.sqlite."""
+    if not auth_path().exists():
+        connect_auth().close()                               # crée verrou.sqlite au besoin
+    # vfs=unix : sans lui, la base jointe hériterait du stockage en mémoire du coffre (une base vide)
+    uri = auth_path().as_uri() + "?vfs=unix" + ("&mode=ro" if readonly else "")
+    con.execute("ATTACH DATABASE ? AS verrou", (uri,))
+    if not con.execute("SELECT 1 FROM verrou.sqlite_master WHERE name = 'auth_lock'").fetchone():
+        con.close()
+        raise RuntimeError("verrou.sqlite n'a pas pu être joint à la connexion aux données.")
+
+
+def connect_readonly() -> sqlite3.Connection:
+    """Connexion en lecture seule pour les pages qui ne font que lire (moindre privilège : une éventuelle
+    injection n'y pourrait rien écrire)."""
+    con = coffre.connect(readonly=True)
+    con.row_factory = sqlite3.Row
+    _attach_auth(con, readonly=True)
     con.execute("PRAGMA query_only = ON")
     return con
 
 
-def connect(path: Path | str | None = None) -> sqlite3.Connection:
-    path = Path(path) if path else config.db_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        os.chmod(path.parent, 0o700)       # données financières : lisibles par soi seul
-    except OSError:
-        pass
-    new = not path.exists()
-    con = sqlite3.connect(path, check_same_thread=False, timeout=10)
+def connect() -> sqlite3.Connection:
+    """Connexion aux données financières (coffre ouvert : sinon coffre.Ferme)."""
+    con = coffre.connect()
     con.row_factory = sqlite3.Row
     con.execute("PRAGMA foreign_keys = ON")
-    con.execute("PRAGMA journal_mode = WAL")
-    con.executescript(SCHEMA)
-    if new:
-        try:
-            os.chmod(path, 0o600)
-        except OSError:
-            pass
+    _attach_auth(con, readonly=False)
     return con

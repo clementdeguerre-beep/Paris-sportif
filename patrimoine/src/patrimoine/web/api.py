@@ -27,7 +27,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from patrimoine import __version__, analytics, config, db, demo, store, verrou
+from patrimoine import __version__, analytics, coffre, config, db, demo, store, verrou
 from patrimoine import categories as cats
 from patrimoine.importers import csvbank
 from patrimoine.sync import enablebanking as eb
@@ -59,46 +59,48 @@ _sync_lock = threading.Lock()       # une synchronisation bancaire à la fois
 
 
 def autosync_loop(stop: threading.Event) -> None:
-    """Synchronise les banques connectées au démarrage puis toutes les 6 heures (si l'appli est ouverte)."""
+    """Synchronise les banques connectées peu après le premier déverrouillage, puis toutes les 6 heures tant que
+    l'application reste ouverte. Avant le premier déverrouillage, les données sont encore chiffrées : on attend."""
     if stop.wait(20):
         return
     while True:
+        delay = 60
         try:
-            con = db.connect()
-            try:
-                if eb.due(con) and _sync_lock.acquire(blocking=False):
-                    try:
-                        eb.sync(con, eb.client_for(con))
-                    finally:
-                        _sync_lock.release()
-            finally:
-                con.close()
+            if coffre.is_open():
+                delay = 1800
+                con = db.connect()
+                try:
+                    if eb.due(con) and _sync_lock.acquire(blocking=False):
+                        try:
+                            eb.sync(con, eb.client_for(con))
+                        finally:
+                            _sync_lock.release()
+                finally:
+                    con.close()
+                    coffre.persist()
+        except coffre.Ferme:   # refermé entre-temps (arrêt de l'application)
+            delay = 60
         except Exception:      # une panne réseau ne doit pas arrêter l'application
             log.exception("synchronisation automatique")
-        if stop.wait(1800):
+        if stop.wait(delay):
             return
 
 
-def reclassify_transfers() -> None:
-    """Au démarrage : les virements entre ses propres comptes déjà enregistrés sortent des revenus et dépenses."""
-    try:
-        con = db.connect()
-        try:
-            store.link_internal_transfers(con)
-        finally:
-            con.close()
-    except Exception:                  # ne jamais empêcher l'application de démarrer
-        log.exception("repérage des virements internes")
+# à chaque ouverture du coffre (premier déverrouillage depuis le lancement) : les virements entre ses propres
+# comptes déjà enregistrés sortent des revenus et dépenses ; la clé bancaire d'une version précédente, en clair
+# sur le disque, entre dans le coffre
+coffre.on_open(store.link_internal_transfers)
+coffre.on_open(eb.adopt_key_file)
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    reclassify_transfers()
     stop = threading.Event()
     if not os.environ.get("PATRIMOINE_NO_AUTOSYNC"):
         threading.Thread(target=autosync_loop, args=(stop,), daemon=True, name="autosync").start()
     yield
     stop.set()
+    coffre.close()                     # dernier enregistrement, clé oubliée
 
 
 app = FastAPI(title="Patrimoine", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
@@ -113,12 +115,21 @@ app.add_middleware(Guard)
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=ALLOWED_HOSTS)     # ajouté en dernier : passe en premier
 
 
+def save_vault() -> None:
+    """Réécrit le fichier chiffré si la requête a modifié les données (sinon rien)."""
+    try:
+        coffre.persist()
+    except Exception:                  # disque plein… : nouvel essai toutes les 2 s (coffre.py), noté au journal
+        log.exception("enregistrement du coffre")
+
+
 def get_con():
     con = db.connect()
     try:
         yield con
     finally:
         con.close()
+        save_vault()
 
 
 def get_ro():
@@ -133,6 +144,12 @@ def get_ro():
 @app.exception_handler(verrou.LockError)
 async def lock_refused(_: Request, exc: verrou.LockError):
     return JSONResponse({"detail": str(exc), **exc.extra}, status_code=exc.status)
+
+
+@app.exception_handler(coffre.Ferme)
+async def vault_closed(_: Request, exc: coffre.Ferme):
+    """Données encore chiffrées (pas de déverrouillage par le PIN depuis le lancement) : écran de verrouillage."""
+    return JSONResponse({"detail": str(exc), "locked": True}, status_code=401)
 
 
 # bornes des entrées : montants finis et raisonnables, textes courts, mois au format AAAA-MM
@@ -681,17 +698,27 @@ def _keep_bank_return(result: dict) -> str:
 @app.get("/api/banques/retour")
 def bank_return(code: Annotated[str, Query(max_length=2048)] = "", state: Annotated[str, Query(max_length=200)] = "",
                 error: Annotated[str, Query(max_length=200)] = "",
-                error_description: Annotated[str, Query(max_length=500)] = "", con=Depends(get_con)):
+                error_description: Annotated[str, Query(max_length=500)] = ""):
     """Adresse de retour déclarée chez Enable Banking : la banque y renvoie après l'identification. Elle s'ouvre
     avant le déverrouillage, donc n'importe quel site peut y envoyer le navigateur : sans demande en cours (« state »
     tiré au hasard ici), message fixe. Sinon, le résultat reste sur le serveur et l'adresse n'emporte qu'un numéro
-    à usage unique : aucun texte ni numéro de lien choisi par un tiers n'arrive dans l'interface."""
-    if not eb.pending(con, state):
+    à usage unique : aucun texte ni numéro de lien choisi par un tiers n'arrive dans l'interface.
+    Données encore chiffrées (l'application a redémarré pendant le passage à la banque) : la demande est perdue,
+    même message fixe."""
+    try:
+        con = db.connect()
+    except coffre.Ferme:
         return RedirectResponse("/#/comptes?retour=inconnu", status_code=303)
     try:
-        result = {"link_id": eb.finish(con, code, state, error, error_description)}
-    except eb.BankError as exc:
-        result = {"error": str(exc)}
+        if not eb.pending(con, state):
+            return RedirectResponse("/#/comptes?retour=inconnu", status_code=303)
+        try:
+            result = {"link_id": eb.finish(con, code, state, error, error_description)}
+        except eb.BankError as exc:
+            result = {"error": str(exc)}
+    finally:
+        con.close()
+        save_vault()
     return RedirectResponse(f"/#/comptes?retour={_keep_bank_return(result)}", status_code=303)
 
 

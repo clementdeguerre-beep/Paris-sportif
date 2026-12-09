@@ -16,7 +16,8 @@ router = APIRouter(prefix="/api/verrou")
 
 
 def get_con():
-    con = db.connect()
+    """Base du verrou (verrou.sqlite) : lisible avant le déverrouillage, sans aucune donnée financière."""
+    con = db.connect_auth()
     try:
         yield con
     finally:

@@ -21,11 +21,13 @@ autre utilisation : ni publicité, ni profilage, ni revente.
 **Où vont les données** : la banque les transmet à Enable Banking (prestataire agréé pour
 l'accès aux comptes au titre de la directive européenne sur les services de paiement, DSP2), qui
 les transmet à Patrimoine sur l'ordinateur de la personne. Elles y sont enregistrées dans une base
-locale (`~/.local/share/patrimoine`), lisible par cette seule personne. Elles ne sont envoyées à
-personne d'autre.
+locale (`~/.local/share/patrimoine`), lisible par cette seule personne et chiffrée (AES-256-GCM,
+clé ouverte seulement par son code PIN ou son code de secours). Elles ne sont envoyées à personne
+d'autre.
 
-**Protection locale** : l'interface est verrouillée par un code PIN, dont seule une empreinte
-argon2id est enregistrée. La biométrie éventuelle reste dans l'appareil de la personne :
+**Protection locale** : l'interface est verrouillée par un code PIN, qui n'est jamais enregistré (il
+sert à ouvrir la clé des données, par dérivation argon2id). La biométrie éventuelle reste dans
+l'appareil de la personne :
 Patrimoine n'en garde qu'une clé publique, jamais d'image ni d'empreinte.
 Le serveur n'écoute que sur l'ordinateur (127.0.0.1) et refuse les requêtes envoyées par
 d'autres sites ouverts dans le navigateur.

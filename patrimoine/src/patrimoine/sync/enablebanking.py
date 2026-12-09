@@ -17,8 +17,8 @@ Déroulé :
 
 Authentification : jeton JWT RS256 signé avec la clé privée ; en-tête `kid` = identifiant de
 l'application ; `iss` = enablebanking.com, `aud` = api.enablebanking.com, durée de vie d'une heure
-(24 h au plus acceptées). La clé reste dans le dossier de données (droits 600) et n'est jamais
-renvoyée à l'interface.
+(24 h au plus acceptées). La clé est gardée dans le coffre (chiffrée sur le disque avec les données,
+voir coffre.py) et n'est jamais renvoyée à l'interface.
 """
 from __future__ import annotations
 
@@ -36,7 +36,7 @@ from urllib.parse import parse_qs, urlparse
 import httpx
 import jwt
 
-from patrimoine import config, store
+from patrimoine import coffre, config, store
 from patrimoine.importers.csvbank import Row
 from patrimoine.textutil import clean_spaces, normalize
 
@@ -70,6 +70,25 @@ APP_ID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-
 AMOUNT_RE = re.compile(r"[+-]?\d{1,13}(?:[.,]\d{1,6})?")
 UNKNOWN_RETURN = ("Retour de la banque non reconnu (demande expirée ou déjà utilisée) : recommence depuis "
                   "« Ajouter une banque » si la connexion n'apparaît pas.")
+# refus de la banque (codes OAuth 2.0, RFC 6749 § 4.1.2.1) : messages fixes, jamais le texte libre de l'adresse
+# de retour (error_description), qu'un tiers qui aurait vu l'adresse pourrait choisir
+REFUSALS = {
+    "access_denied": "Autorisation refusée ou annulée à la banque : rien n'a été relié. Recommence depuis "
+                     "« Ajouter une banque » si c'était une erreur.",
+    "temporarily_unavailable": "La banque est momentanément indisponible : réessaie un peu plus tard.",
+    "server_error": "La banque a rencontré une erreur pendant l'autorisation : réessaie un peu plus tard.",
+}
+REFUSAL_OTHER = ("La banque a refusé la demande d'autorisation (erreur technique{code}). Réessaie ; si cela se "
+                 "répète, vérifie la configuration dans le panneau Enable Banking.")
+
+
+def refusal_message(error: str) -> str:
+    """Message fixe pour un refus de la banque ; le code inconnu n'est repris que s'il ressemble à un code."""
+    code = (error or "").strip().lower()
+    if code in REFUSALS:
+        return REFUSALS[code]
+    shown = f" « {code} »" if re.fullmatch(r"[a-z0-9_.-]{1,40}", code) else ""
+    return REFUSAL_OTHER.format(code=shown)
 
 
 log = logging.getLogger("patrimoine.banque")
@@ -94,7 +113,33 @@ def default_redirect() -> str:
 
 
 def key_path() -> Path:
+    """Clé des versions précédentes, en clair à côté des données : rangée dans le coffre à son ouverture."""
     return config.data_dir() / "enablebanking.pem"
+
+
+def stored_key(con: sqlite3.Connection) -> str | None:
+    row = con.execute("SELECT private_key FROM bank_secret WHERE id = 1").fetchone()
+    return row[0] if row else None
+
+
+def adopt_key_file(con: sqlite3.Connection) -> None:
+    """À l'ouverture du coffre : la clé .pem d'une version précédente y entre (chiffrée), puis le fichier en clair
+    est supprimé, seulement une fois le coffre réécrit sur le disque. Un fichier qui ne correspond pas à la clé
+    gardée (déposé à la main ?) reste là : on ne supprime pas ce qu'on n'a pas repris."""
+    path = key_path()
+    if not path.exists():
+        return
+    text = path.read_text(encoding="utf-8")
+    current = stored_key(con)
+    if not current and text.strip():
+        con.execute("INSERT OR REPLACE INTO bank_secret(id, private_key) VALUES (1, ?)", (text.strip() + "\n",))
+        con.commit()
+        current = text.strip() + "\n"
+    if current and current.strip() == text.strip():
+        coffre.persist()
+        path.unlink(missing_ok=True)
+    else:
+        log.warning("clé Enable Banking : le fichier .pem ne correspond pas à la clé gardée, il est laissé en place")
 
 
 def now_utc() -> datetime:
@@ -205,7 +250,7 @@ def error_message(status: int, response, app_id: str = "") -> str:
 
 # --------------------------------------------------------------------------- configuration
 def configured(con: sqlite3.Connection) -> bool:
-    return bool(store.get_settings(con).get("eb_app_id")) and key_path().exists()
+    return bool(store.get_settings(con).get("eb_app_id")) and bool(stored_key(con))
 
 
 def save_credentials(con: sqlite3.Connection, app_id: str, private_key: str | None, redirect_url: str) -> None:
@@ -227,27 +272,27 @@ def save_credentials(con: sqlite3.Connection, app_id: str, private_key: str | No
         except Exception as exc:
             raise BankError("Cette clé privée n'est pas lisible : dépose le fichier .pem téléchargé lors de la "
                             "création de l'application.") from exc
-        path = key_path()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(private_key)
-        os.chmod(path, 0o600)
-    elif not key_path().exists():
+        con.execute("INSERT OR REPLACE INTO bank_secret(id, private_key) VALUES (1, ?)", (private_key,))
+    elif not stored_key(con):
         raise BankError("Dépose la clé privée (.pem) de l'application.")
     store.set_settings(con, {"eb_app_id": app_id, "eb_redirect_url": redirect_url})
+    con.commit()
+    key_path().unlink(missing_ok=True)          # ancienne copie en clair d'une version précédente
 
 
 def forget_credentials(con: sqlite3.Connection) -> None:
-    key_path().unlink(missing_ok=True)
+    con.execute("DELETE FROM bank_secret")
     store.set_settings(con, {"eb_app_id": "", "eb_redirect_url": ""})
+    con.commit()
+    key_path().unlink(missing_ok=True)
 
 
 def client_for(con: sqlite3.Connection, http: httpx.Client | None = None) -> Client:
     s = store.get_settings(con)
-    if not s.get("eb_app_id") or not key_path().exists():
+    key = stored_key(con)
+    if not s.get("eb_app_id") or not key:
         raise BankError("Connexion automatique pas encore configurée.")
-    return Client(s["eb_app_id"], key_path().read_text(encoding="utf-8"), http=http)
+    return Client(s["eb_app_id"], key, http=http)
 
 
 def redirect_url(con: sqlite3.Connection) -> str:
@@ -286,12 +331,13 @@ def pending(con: sqlite3.Connection, state: str) -> bool:
 def finish(con: sqlite3.Connection, code: str, state: str, error: str = "", description: str = "",
            client: Client | None = None) -> int:
     """Retour de la banque, que le navigateur y soit renvoyé ou que l'adresse soit collée : ouvre la session et
-    renvoie le numéro du lien. N'importe quel site peut fabriquer une adresse de retour, avec le message de son
-    choix : le texte de la banque n'est repris que pour une demande en cours (« state » connu d'ici seulement)."""
+    renvoie le numéro du lien. N'importe quel site peut fabriquer une adresse de retour : seule une demande en cours
+    (« state » connu d'ici seulement) est traitée, et un refus n'affiche qu'un message fixe choisi d'après le code
+    d'erreur (le texte libre `description` n'est jamais montré)."""
     if not pending(con, state):
         raise BankError(UNKNOWN_RETURN)
     if error:
-        raise BankError(f"La banque a refusé ou annulé l'autorisation : {(description or error)[:300]}")
+        raise BankError(refusal_message(error))
     if not code:
         raise BankError("Retour de la banque sans code d'autorisation.")
     return complete(con, client or client_for(con), code, state)

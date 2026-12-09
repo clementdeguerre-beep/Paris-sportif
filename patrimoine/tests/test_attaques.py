@@ -7,6 +7,7 @@ import pytest
 from conftest import TEST_PIN, unlock
 from patrimoine import db, verrou
 from patrimoine.importers import csvbank
+from patrimoine.sync import enablebanking as eb
 from test_verrou import SoftKey
 
 OTHER_PIN = "385027"
@@ -63,7 +64,8 @@ def test_passkey_answer_from_another_localhost_page_is_refused(client):
 # --------------------------------------------------------------------------- A10 : accès bref à l'appli ouverte
 def test_sensitive_actions_need_a_recent_pin(clock, client):
     pin_session(client)
-    clock[0] += verrou.CONFIRM_TTL + 1                               # déverrouillée il y a plus de 5 minutes
+    assert verrou.CONFIRM_TTL == 60                                  # fenêtre courte : une minute
+    clock[0] += verrou.CONFIRM_TTL + 1                               # déverrouillée il y a plus d'une minute
     key = SoftKey()
     attempts = {
         "export": lambda: client.get("/api/export"),
@@ -191,12 +193,12 @@ def test_restored_settings_are_validated(client):
 
 
 # --------------------------------------------------------------------------- moindre privilège, en-têtes, hôtes
-def test_reading_pages_use_a_read_only_connection(home):
-    con = db.connect()
-    con.close()
+def test_reading_pages_use_a_read_only_connection(con):
     ro = db.connect_readonly()
     with pytest.raises(Exception, match="readonly|read-only|query_only"):
         ro.execute("DELETE FROM transactions")
+    with pytest.raises(Exception, match="readonly|read-only|query_only"):
+        ro.execute("DELETE FROM auth_events")                 # journal de sécurité (verrou.sqlite) non plus
 
 
 def test_hardened_headers_and_hosts(anon):
@@ -286,8 +288,7 @@ def test_other_sites_cannot_put_words_in_the_app(client):
     location = r.headers["location"]
     assert location.startswith("/#/comptes?retour=") and "Annul" not in location
     key = location.rsplit("=", 1)[1]
-    assert client.get(f"/api/banques/retour/{key}").json() == {
-        "error": "La banque a refusé ou annulé l'autorisation : Annulé par le client"}
+    assert client.get(f"/api/banques/retour/{key}").json() == {"error": eb.REFUSALS["access_denied"]}
     assert client.get(f"/api/banques/retour/{key}").status_code == 404     # lu une seule fois
     client.headers.pop("Authorization")
     assert client.get("/api/banques/retour/nimporte").status_code == 401    # et seulement déverrouillé

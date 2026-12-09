@@ -7,9 +7,10 @@ budgets, abonnements, placements, objectifs et indépendance financière. Thème
 > **Tes données restent sur l'ordinateur.** L'application n'écoute que sur l'ordinateur
 > (127.0.0.1), les polices sont incluses et la base de données est rangée dans
 > `~/.local/share/patrimoine`, hors du dossier du code : un `git pull` ou un `git add -A` ne peut
-> ni l'effacer ni la publier. Seule exception, si tu l'actives : la connexion automatique aux
-> banques passe par Enable Banking (voir plus bas). L'interface est protégée par un **code PIN**
-> (et, si tu veux, la biométrie de l'appareil).
+> ni l'effacer ni la publier. Elle y est **chiffrée** : seuls ton code PIN ou ton code de secours
+> l'ouvrent. Seule exception, si tu l'actives : la connexion automatique aux banques passe par
+> Enable Banking (voir plus bas). L'interface est protégée par le même **code PIN** (et, si tu
+> veux, la biométrie de l'appareil).
 
 ## Installation
 
@@ -50,15 +51,19 @@ toute donnée sans déverrouillage, pas seulement l'écran.
 
 - **Code PIN à 6 chiffres**, choisi au premier lancement. Les codes trop faciles sont refusés
   (123456, 111111, 121212, 123321, motifs du clavier, dates comme 150389…). Il n'est jamais
-  enregistré : seule son empreinte argon2id (salée) l'est.
+  enregistré : il sert à ouvrir la clé de tes données chiffrées (voir « Chiffrement » ci-dessous).
 - **Code de secours** (16 caractères), affiché une seule fois à la création : note-le sur papier ou
-  dans un gestionnaire de mots de passe. Il sert si tu oublies le PIN ou s'il est bloqué. Il ne sert
-  qu'une fois : après usage, tu choisis un nouveau PIN et un nouveau code de secours t'est donné.
+  dans un gestionnaire de mots de passe. Il sert si tu oublies le PIN ou s'il est bloqué. Après
+  usage, tu choisis un nouveau PIN et un nouveau code de secours t'est donné (l'ancien ne marche
+  plus). **Sans le PIN ni le code de secours, les données sont perdues** : seule une sauvegarde
+  exportée permet alors de les retrouver.
 - **Biométrie** (facultative) : empreinte ou visage reconnus par l'appareil (capteur du Chromebook,
   Windows Hello, Touch ID) ou ton téléphone (Face ID, empreinte), grâce aux clés d'accès du
   navigateur (WebAuthn). La donnée biométrique ne quitte jamais l'appareil : Patrimoine ne garde
   qu'une clé publique. Elle ne marche qu'à l'adresse `http://localhost:8502` ; si elle échoue ou
-  n'existe pas, le PIN reste proposé.
+  n'existe pas, le PIN reste proposé. Après un redémarrage de l'application, le **premier**
+  déverrouillage se fait avec le PIN (comme un téléphone) : la biométrie prouve que c'est toi, mais
+  n'ouvre pas les données chiffrées.
 - **Essais limités** : après 5 erreurs, attente de 30 s, puis 1 min, 5 min, 15 min, 1 h ; à la
   10e erreur, le PIN est bloqué et seuls le code de secours ou la biométrie déverrouillent. Les
   compteurs sont gardés même si l'application redémarre.
@@ -72,24 +77,50 @@ toute donnée sans déverrouillage, pas seulement l'écran.
 - **Actions sensibles reconfirmées** : exporter ou restaurer une sauvegarde, tout effacer (y compris
   effacer ou recharger la démo, et supprimer un compte qui a un historique), changer la connexion
   bancaire, ajouter ou retirer la biométrie, ou retarder le verrouillage redemandent le PIN (ou la
-  biométrie) s'il a été tapé il y a plus de 5 minutes. Quelqu'un qui trouve l'application ouverte ne
+  biométrie) s'il a été tapé il y a plus d'une minute. Quelqu'un qui trouve l'application ouverte ne
   peut donc ni emporter ou effacer tes données d'un clic, ni ajouter son propre téléphone.
 - **Verrouiller** ferme la session dans tous les onglets ouverts ; chaque verrouillage recharge la page,
   si bien que rien de ce qui était affiché ne reste en mémoire.
 
-**Code PIN et code de secours perdus** : dans le Terminal Linux,
+**Code PIN et code de secours perdus** : les données chiffrées ne peuvent plus être ouvertes. Pour
+repartir de zéro, arrête Patrimoine s'il tourne, puis dans le Terminal Linux :
 
 ```bash
 ~/Patrimoine/patrimoine/.venv/bin/patrimoine verrou reinitialiser
 ```
 
-Le PIN, le code de secours et la biométrie sont effacés ; tes données restent, et l'application
-demande un nouveau PIN à la prochaine ouverture.
+Le PIN, le code de secours, la biométrie **et les données chiffrées** sont effacés ; l'application
+demande un nouveau PIN à la prochaine ouverture, et tu peux restaurer une sauvegarde exportée.
 
-Limite à connaître : le verrou protège l'application, pas les fichiers. Quelqu'un qui utilise ta
-session ChromeOS (et donc le Terminal Linux) peut lire la base ou réinitialiser le verrou : ferme
-ou verrouille ta session ChromeOS quand tu t'éloignes. Session fermée, ChromeOS garde tes fichiers
-chiffrés.
+### Chiffrement des données
+
+- Sur le disque, `patrimoine.coffre` contient toute la base (comptes, opérations, placements, clé
+  Enable Banking), chiffrée en **AES-256-GCM** avec une clé tirée au hasard. Cette clé est gardée
+  deux fois dans `verrou.sqlite`, enveloppée par une clé dérivée du PIN et par une clé dérivée du
+  code de secours (**argon2id**, 128 Mio, sel aléatoire) : le bon code l'ouvre, un mauvais échoue.
+  Une modification du fichier est détectée, il n'est jamais lu de travers.
+- Après le premier déverrouillage, les données vivent dans la mémoire de l'application, et chaque
+  changement est réécrit chiffré sur le disque aussitôt (fichier temporaire, puis remplacement).
+- La première ouverture après la mise à jour chiffre l'ancienne base (en clair) et la supprime ; un
+  **nouveau code de secours** est alors affiché une fois (l'ancien ne peut pas servir de clé).
+- Les commandes `patrimoine import | demo | export | info` demandent le PIN dans le terminal. Pendant
+  que l'application tourne déverrouillée, elle seule tient les données : fais-le depuis
+  l'interface, ou arrête-la d'abord.
+
+Limites à connaître :
+
+- Une **sauvegarde exportée** n'est pas chiffrée : range-la en lieu sûr (clé USB à toi, coffre de
+  mots de passe…).
+- Tant que l'application tourne déverrouillée, les données sont en clair **dans sa mémoire** : un
+  programme qui a la main sur ta session Linux pourrait les y lire. Ferme ou verrouille ta session
+  ChromeOS quand tu t'éloignes.
+- Quelqu'un qui copierait `patrimoine.coffre` **et** `verrou.sqlite` pourrait essayer tous les PIN
+  hors de l'application : chaque essai coûte un calcul argon2id volontairement lent, mais un PIN
+  n'a qu'un million de valeurs. Le code de secours, lui, ne se devine pas.
+- Un programme de ta session peut toujours **effacer** les fichiers ou remettre une ancienne version
+  du fichier chiffré (il ne peut pas le lire ni le modifier sans que ça se voie).
+- L'ancienne base en clair est supprimée, mais le disque peut en garder des traces jusqu'à ce que la
+  place soit réutilisée. Session fermée, ChromeOS chiffre l'ensemble de tes fichiers.
 
 ## Les pages
 
@@ -170,8 +201,9 @@ Seules les opérations comptabilisées sont importées (les opérations en atten
 changer). L'accord donné à la banque dure au plus 180 jours : le bouton **Reconnecter** le renouvelle
 sans perdre le rangement des comptes.
 
-La clé privée reste dans `~/.local/share/patrimoine/enablebanking.pem` (lisible par toi seul),
-n'est jamais affichée ni incluse dans les sauvegardes ; les sessions bancaires non plus (après une
+La clé privée est gardée dans la base chiffrée (voir « Chiffrement des données ») : tu peux
+supprimer le fichier `.pem` de tes Téléchargements une fois la connexion configurée. Elle n'est
+jamais affichée ni incluse dans les sauvegardes ; les sessions bancaires non plus (après une
 restauration, reconnecte la banque).
 
 > Le connecteur suit la documentation publique d'Enable Banking et a été testé contre une fausse
@@ -213,12 +245,12 @@ sans rien modifier.
 | Commande | Rôle |
 |---|---|
 | `patrimoine dashboard` | Lance l'application (http://localhost:8502) et ouvre le navigateur |
-| `patrimoine import releve.csv --compte "Compte courant"` | Importe un relevé (compte créé s'il n'existe pas ; `--solde 1234,56` si le fichier ne le donne pas) |
-| `patrimoine demo` | Charge les données de démonstration (refuse s'il y a déjà des relevés importés) |
-| `patrimoine export [fichier.json]` | Écrit une sauvegarde |
-| `patrimoine info` | Emplacement des données, nombre de comptes et d'opérations |
+| `patrimoine import releve.csv --compte "Compte courant"` | Importe un relevé (compte créé s'il n'existe pas ; `--solde 1234,56` si le fichier ne le donne pas) — demande le PIN |
+| `patrimoine demo` | Charge les données de démonstration (refuse s'il y a déjà des relevés importés) — demande le PIN |
+| `patrimoine export [fichier.json]` | Écrit une sauvegarde (non chiffrée) — demande le PIN |
+| `patrimoine info` | Emplacement des données, nombre de comptes et d'opérations — demande le PIN |
 | `patrimoine verrou etat` | État du verrou (PIN actif ou bloqué, biométrie, délai d'inactivité) |
-| `patrimoine verrou reinitialiser` | Code oublié : efface PIN, code de secours et biométrie (les données restent) |
+| `patrimoine verrou reinitialiser` | Codes perdus : efface PIN, code de secours, biométrie **et les données chiffrées** (application arrêtée) |
 | `pytest` | Lance les tests (formats de banques, classement, calculs, API, verrou et biométrie, connexion Enable Banking contre une fausse API) |
 
 La variable `PATRIMOINE_HOME` change le dossier des données (utile pour essayer sans toucher aux
@@ -235,8 +267,10 @@ src/patrimoine/
   store.py               comptes, opérations, règles, budgets, placements, objectifs, sauvegarde
   analytics.py           patrimoine dans le temps, flux du mois, budgets, abonnements, analyse du mois
   demo.py                données de démonstration
-  db.py, config.py       base SQLite (montants en centimes) et emplacement des données
-  verrou.py              code PIN (argon2id), code de secours, blocages, sessions, biométrie (WebAuthn)
+  db.py, config.py       bases SQLite (montants en centimes) et emplacement des données
+  coffre.py              base chiffrée sur le disque (AES-256-GCM), ouverte en mémoire après déverrouillage
+  verrou.py              code PIN et code de secours (clé des données enveloppée, argon2id), blocages,
+                         sessions, biométrie (WebAuthn)
   web/api.py             API JSON (FastAPI), écoute sur 127.0.0.1
   web/guard.py           garde de toutes les routes : verrou, anti-CSRF, sondes d'autres sites, taille des
                          requêtes, en-têtes de sécurité

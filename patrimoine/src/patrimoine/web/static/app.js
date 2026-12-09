@@ -896,10 +896,25 @@ async function renderAccounts() {
   if (back) { history.replaceState(null, "", "#/comptes"); state.params = new URLSearchParams(); bankReturned(back); }
 }
 
+// départ vers la banque, noté dans ce navigateur : « retour non reconnu » ne s'affiche qu'à quelqu'un qui vient
+// vraiment d'y aller (un autre site peut ouvrir l'adresse de retour, pas faire croire à une connexion ratée)
+const BANK_TRIP = "patrimoine.banque.depart";
+const BANK_TRIP_MAX = 30 * 60 * 1000;
+function noteBankTrip() { try { localStorage.setItem(BANK_TRIP, String(Date.now())); } catch { /* stockage indisponible */ } }
+function takeBankTrip() {
+  let at = 0;
+  try { at = Number(localStorage.getItem(BANK_TRIP)) || 0; localStorage.removeItem(BANK_TRIP); } catch { /* stockage indisponible */ }
+  return at > 0 && Date.now() - at >= 0 && Date.now() - at < BANK_TRIP_MAX;
+}
+
 // retour de la banque : l'adresse ne porte qu'un numéro à usage unique ; le message ou le lien ouvert sont lus
 // sur le serveur. Un autre site peut ouvrir l'application, pas y faire afficher un texte ni une fenêtre de son choix.
 async function bankReturned(key) {
-  if (key === "inconnu") return toast("Retour de la banque non reconnu (demande expirée ou déjà utilisée) : recommence depuis « Ajouter une banque » si la connexion n'apparaît pas.", "error");
+  const tripped = takeBankTrip();
+  if (key === "inconnu") {
+    if (tripped) toast("Retour de la banque non reconnu (demande expirée ou déjà utilisée) : recommence depuis « Ajouter une banque » si la connexion n'apparaît pas.", "error");
+    return;
+  }
   let r;
   try { r = await api(`/api/banques/retour/${encodeURIComponent(key)}`); } catch { return; }   // déjà affiché ou expiré
   if (r.error) toast(r.error, "error"); else await openBankMap(r.link_id);
@@ -957,7 +972,7 @@ function openBankSetup() {
         <label class="field"><span>Clé privée (.pem)</span><input class="input" type="file" name="pem" accept=".pem,.key,text/plain"><small>${b.configured ? "Déjà enregistrée : laisse vide pour la garder" : "Le fichier téléchargé à l'étape 4"}</small></label>
         <label class="field"><span>Adresse de retour</span><input class="input" name="redirect_url" value="${esc(b.redirect_url)}"><small>Identique à celle déclarée chez Enable Banking</small></label>
       </div>
-      <div class="note">${icon("lock")}<span>La clé reste sur cet ordinateur (<code>${esc(state.meta.data_dir)}/enablebanking.pem</code>, lisible par toi seul) et n'est jamais affichée.</span></div>`,
+      <div class="note">${icon("lock")}<span>La clé reste sur cet ordinateur, chiffrée avec tes données (elle ne s'ouvre qu'avec ton code PIN ou ton code de secours), et n'est jamais affichée. Tu peux ensuite supprimer le fichier .pem de tes Téléchargements.</span></div>`,
     foot: `${b.configured ? `<button type="button" class="btn danger left" data-forget>${icon("trash", 16)} Oublier la configuration</button>` : ""}<button type="submit" class="btn primary">${icon("check")} Enregistrer et tester</button>`,
     onSubmit: async (form, d) => {
       const body = { app_id: form.app_id.value.trim(), redirect_url: form.redirect_url.value.trim() };
@@ -1056,7 +1071,7 @@ function openBankAdd(link = null, paste = null) {
     btn.disabled = true;
     try {
       const r = await api("/api/banques/connexion", { method: "POST", body: { name: btn.dataset.name, country: btn.dataset.country, link_id: link?.id || null, max_validity: Number(btn.dataset.validity) || null } });
-      if (state.bank.auto_return) { location.href = r.url; return; }
+      if (state.bank.auto_return) { noteBankTrip(); location.href = r.url; return; }
       showPasteStep(btn.dataset.name, r.url);
     } catch (err) { btn.disabled = false; fail(err); }
   });
@@ -1165,7 +1180,7 @@ async function renderSettings() {
   </section>
   <section class="card">
     <div class="card-head"><h2>Données</h2></div>
-    <div class="note">${icon("lock")}<span>Tout est enregistré dans <code>${esc(m.data_dir)}</code>, sur cet ordinateur. L'application n'écoute que sur l'ordinateur lui-même (127.0.0.1) et n'envoie rien sur internet. Pense à faire une sauvegarde de temps en temps.</span></div>
+    <div class="note">${icon("lock")}<span>Tout est enregistré dans <code>${esc(m.data_dir)}</code>, sur cet ordinateur, chiffré : sans ton code PIN ou ton code de secours, le fichier est illisible. L'application n'écoute que sur l'ordinateur lui-même (127.0.0.1) et n'envoie rien sur internet. Fais une sauvegarde de temps en temps : si tu perdais les deux codes, elle serait le seul moyen de retrouver tes données.</span></div>
     <div class="actions">
       <button class="btn" data-action="export">${icon("download")} Exporter une sauvegarde</button>
       <label class="btn">${icon("upload")} Restaurer une sauvegarde<input type="file" accept=".json,application/json" data-change="restore" hidden></label>
@@ -1200,7 +1215,7 @@ function securityCard(lock, passkeys, events = []) {
     ${lock.has_recovery ? "" : `<div class="note warn">${icon("alert")}<span>Aucun code de secours valable : sans lui, un code PIN oublié ou bloqué ne se récupère qu'en ligne de commande. Crée-en un.</span></div>`}
     ${events.length ? `<details class="journal"><summary>Journal de sécurité <span class="muted">(${events.length} derniers événements)</span></summary>
       <ul>${events.map((e) => `<li class="${/echec|bloque|desactive/.test(e.event) ? "bad" : ""}"><span class="num muted">${esc(new Date(e.at).toLocaleString("fr-FR", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }))}</span> ${esc(e.label)}${e.detail ? ` <span class="muted">· ${esc(e.detail)}</span>` : ""}</li>`).join("")}</ul></details>` : ""}
-    <div class="hint">Le code PIN n'est jamais enregistré, seulement son empreinte (argon2id). Les actions sensibles (export, restauration, effacement, connexion bancaire, biométrie, verrouillage plus tardif) redemandent le PIN au-delà de 5 minutes. 5 erreurs : blocage temporaire, de plus en plus long ; 10 erreurs : code de secours obligatoire. La biométrie passe par les clés d'accès de l'appareil (empreinte, visage, téléphone) : Patrimoine ne reçoit aucune donnée biométrique.${onLocalhost ? "" : " Elle fonctionne seulement à l'adresse http://localhost:8502."}</div>
+    <div class="hint">Le code PIN n'est jamais enregistré : il ouvre la clé de tes données, chiffrées sur cet ordinateur (dérivation argon2id). Les actions sensibles (export, restauration, effacement, connexion bancaire, biométrie, verrouillage plus tardif) redemandent le PIN (ou la biométrie) au-delà d'une minute. 5 erreurs : blocage temporaire, de plus en plus long ; 10 erreurs : code de secours obligatoire. La biométrie passe par les clés d'accès de l'appareil (empreinte, visage, téléphone) : Patrimoine ne reçoit aucune donnée biométrique.${onLocalhost ? "" : " Elle fonctionne seulement à l'adresse http://localhost:8502."}</div>
   </section>`;
 }
 function pinModal({ title, steps, onDone }) {
@@ -1261,7 +1276,7 @@ function askConfirmation() {
     let done = false;
     const dlg = pinModal({
       title: "Confirme que c'est bien toi",
-      steps: [{ text: "Action sensible : retape ton code PIN. Il ne sera plus demandé pendant 5 minutes." }],
+      steps: [{ text: "Action sensible : retape ton code PIN. Il ne sera plus demandé pendant 1 minute." }],
       onDone: async ([pin], d) => {
         try { await Verrou.call("/api/verrou/confirmer", { method: "POST", body: { pin } }); }
         catch (err) { if (err.status === 401 && err.data.locked) { d.close(); Verrou.expired(); return; } throw err; }

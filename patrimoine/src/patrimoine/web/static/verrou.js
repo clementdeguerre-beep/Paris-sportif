@@ -321,20 +321,21 @@ const Verrou = (() => {
     return `<div class="secours-code" aria-label="Code de secours">${escv(code)}</div>
       <ul class="verrou-list">
         <li>Il remplace le code PIN si tu l'oublies, ou s'il est bloqué après trop d'essais.</li>
+        <li>Tes données sont chiffrées avec ces deux codes : sans le code PIN <b>ni</b> ce code, elles sont perdues (sauf sauvegarde exportée).</li>
         <li>Note-le sur papier ou dans un gestionnaire de mots de passe, <b>pas</b> dans un fichier de cet ordinateur.</li>
         <li>Il ne sera plus affiché.</li>
       </ul>
       <label class="verrou-check"><input type="checkbox" data-v="noted"> Je l'ai noté en lieu sûr</label>`;
   }
-  function showRecovery(code, next, title = "Ton code de secours") {
-    const r = screen({ title, text: "Garde ce code : c'est ta seule solution si le code PIN est perdu ou bloqué.",
+  function showRecovery(code, next, title = "Ton code de secours", text = "Garde ce code : c'est ta seule solution si le code PIN est perdu ou bloqué.") {
+    const r = screen({ title, text,
       body: `${recoveryHTML(code)}<button type="button" class="btn primary" data-v="next" disabled>Continuer</button>` });
     const box = r.querySelector('[data-v="noted"]'), btn = r.querySelector('[data-v="next"]');
     box.addEventListener("change", () => { btn.disabled = !box.checked; });
     btn.addEventListener("click", () => next());
   }
   function setupPin(message = "") {
-    const r = screen({ title: "Protège Patrimoine", text: "Choisis un code PIN à 6 chiffres. Il sera demandé à chaque ouverture, après quelques minutes sans activité et quand tu quittes l'onglet.",
+    const r = screen({ title: "Protège Patrimoine", text: "Choisis un code PIN à 6 chiffres. Il chiffre aussi tes données sur cet ordinateur, et sera demandé à chaque ouverture, après quelques minutes sans activité et quand tu quittes l'onglet.",
       body: '<div id="pad"></div>' });
     const p = pad(r.querySelector("#pad"), {
       onComplete: async (pin) => {
@@ -410,8 +411,13 @@ const Verrou = (() => {
     if (!status.configured) { setupPin(); return; }
     if (status.pin.disabled) { disabledScreen(); return; }
     const support = await bioSupport();
-    const canBio = status.passkeys > 0 && support.webauthn && support.hostOk;
-    const r = screen({ title: "Patrimoine est verrouillé", text: escv(message || "Tape ton code PIN pour continuer."), body: '<div id="pad"></div>',
+    // après un redémarrage, les données sont encore chiffrées : seul le code PIN (ou de secours) les ouvre
+    const pinFirst = status.vault_open === false;
+    const canBio = status.passkeys > 0 && support.webauthn && support.hostOk && !pinFirst;
+    // le motif du dernier verrouillage (onglet quitté…) ne compte plus après un redémarrage : on explique plutôt l'absence de biométrie
+    const restarted = pinFirst && status.passkeys > 0;
+    const hint = restarted ? "Patrimoine vient de démarrer : tape ton code PIN (il ouvre tes données chiffrées). Ensuite, la biométrie suffira." : "Tape ton code PIN pour continuer.";
+    const r = screen({ title: "Patrimoine est verrouillé", text: escv(restarted ? hint : message || hint), body: '<div id="pad"></div>',
       links: `<button type="button" class="link-btn" data-v="forgot">Code oublié ?</button>${canBio ? `<button type="button" class="link-btn" data-v="bio">Utiliser la biométrie</button>` : ""}` });
     const p = pad(r.querySelector("#pad"), { bio: canBio ? () => tryBio(p) : null, onComplete: (pin) => submitPin(pin, p) });
     r.querySelector('[data-v="forgot"]').addEventListener("click", () => recoveryScreen(false));
@@ -435,9 +441,12 @@ const Verrou = (() => {
   }
   async function disabledScreen(message = "") {
     const support = await bioSupport();
-    const canBio = status && status.passkeys > 0 && support.webauthn && support.hostOk;
-    const r = screen({ title: "Code PIN bloqué",
-      text: `${message ? `${escv(message)} ` : ""}Après 10 essais incorrects, le code PIN ne suffit plus : déverrouille avec ton code de secours${canBio ? " ou la biométrie" : ""}.`,
+    const canBio = status && status.passkeys > 0 && support.webauthn && support.hostOk && status.vault_open !== false;
+    const blocked = !status || status.pin.failures >= 10;
+    const why = blocked ? `Après 10 essais incorrects, le code PIN ne suffit plus : déverrouille avec ton code de secours${canBio ? " ou la biométrie" : ""}.`
+      : "Ton nouveau code PIN n'a pas encore été choisi : déverrouille avec ton code de secours.";
+    const r = screen({ title: blocked ? "Code PIN bloqué" : "Code de secours",
+      text: `${message && blocked ? `${escv(message)} ` : ""}${why}`,
       body: `<div class="verrou-actions"><button type="button" class="btn primary" data-v="rec">${svg("key", 18)} Utiliser le code de secours</button>${canBio ? `<button type="button" class="btn" data-v="bio">${svg("finger", 18)} Biométrie</button>` : ""}</div>
         <div class="pad-msg" data-v="msg" aria-live="assertive"></div>` });
     r.querySelector('[data-v="rec"]').addEventListener("click", () => recoveryScreen(true));
@@ -450,7 +459,7 @@ const Verrou = (() => {
           <button class="btn primary" type="submit">Valider</button></form>
         <div class="pad-msg" data-v="msg" aria-live="assertive"></div>
         <details class="verrou-help"><summary>Code de secours perdu ?</summary>
-          <p>Ouvre le Terminal Linux et tape la commande ci-dessous. Elle efface le code PIN, le code de secours et la biométrie ; tes données restent. Tu choisiras ensuite un nouveau code ici.</p>
+          <p>Sans le code PIN ni le code de secours, tes données chiffrées ne peuvent plus être ouvertes. Pour repartir de zéro, ouvre le Terminal Linux, arrête Patrimoine s'il tourne, puis tape la commande ci-dessous : elle efface le code PIN, le code de secours, la biométrie <b>et les données chiffrées</b>. Tu choisiras ensuite un nouveau code ici et pourras restaurer une sauvegarde exportée (Réglages → Restaurer).</p>
           <code>~/Patrimoine/patrimoine/.venv/bin/patrimoine verrou reinitialiser</code></details>`,
       links: blocked ? "" : '<button type="button" class="link-btn" data-v="back">Revenir au code PIN</button>' });
     const form = r.querySelector('[data-v="form"]'), input = form.querySelector("input");
@@ -503,6 +512,12 @@ const Verrou = (() => {
     status = res.status || status;
     unlockInfo = { failedAttempts: res.failed_attempts || 0 };
     if (res.must_change) { newPin(); return; }
+    // premier déverrouillage après la mise à jour : les données viennent d'être chiffrées avec un nouveau code de secours
+    if (res.recovery_code) {
+      showRecovery(res.recovery_code, () => finish(), "Tes données sont maintenant chiffrées",
+        "Elles ne s'ouvrent plus qu'avec ton code PIN ou ce nouveau code de secours. L'ancien code de secours ne marche plus : note celui-ci.");
+      return;
+    }
     await finish();
   }
   async function finish() {

@@ -1,6 +1,5 @@
 """Connexion Enable Banking, contre une fausse API (aucun appel réseau)."""
 import json
-import stat
 from datetime import date
 
 import httpx
@@ -109,11 +108,17 @@ def test_credentials_are_private(con, keypair):
         eb.save_credentials(con, APP, "pas une clé", "")
     eb.save_credentials(con, APP, keypair[0], "")
     assert eb.configured(con)
-    assert stat.S_IMODE(eb.key_path().stat().st_mode) == 0o600
+    # la clé est dans le coffre (chiffrée sur le disque), jamais dans un fichier en clair ni dans une sauvegarde
+    from patrimoine import coffre, store
+    assert not eb.key_path().exists()
+    coffre.persist()
+    assert b"PRIVATE KEY" not in coffre.path().read_bytes()
+    assert "PRIVATE KEY" not in json.dumps(store.export_all(con))
     assert eb.redirect_url(con).startswith("http://localhost:8502/")
     assert "PRIVATE KEY" not in json.dumps(eb.overview(con))
     eb.forget_credentials(con)
     assert not eb.configured(con) and not eb.key_path().exists()
+    assert con.execute("SELECT COUNT(*) FROM bank_secret").fetchone()[0] == 0
 
 
 def test_full_flow(con, client, fake):
@@ -178,10 +183,18 @@ def test_errors_are_explained(con, client):
     state = con.execute("SELECT state FROM bank_links").fetchone()[0]
     with pytest.raises(eb.BankError, match="422.*Code expiré"):
         eb.complete(con, client, "mauvais", state)
-    # adresse collée : le refus de la banque est expliqué pour une demande en cours…
-    with pytest.raises(eb.BankError, match="refusé ou annulé l'autorisation : Annulé par le client"):
+    # adresse collée : le refus de la banque est expliqué pour une demande en cours, par un message fixe (le texte
+    # libre de l'adresse n'est jamais repris : un tiers qui aurait vu l'adresse pourrait le choisir)
+    with pytest.raises(eb.BankError) as refused:
         eb.finish_pasted(con, f"http://localhost:8502/api/banques/retour?error=access_denied&"
                               f"error_description=Annul%C3%A9+par+le+client&state={state}", client)
+    assert str(refused.value) == eb.REFUSALS["access_denied"] and "Annulé" not in str(refused.value)
+    with pytest.raises(eb.BankError) as refused:
+        eb.finish(con, "", state, "invalid_scope", "Appelez le 01 23 45 67 89")
+    assert "invalid_scope" in str(refused.value) and "Appelez" not in str(refused.value)
+    with pytest.raises(eb.BankError) as refused:
+        eb.finish(con, "", state, "Appelez le 01 23 45 67 89 <b>", "")
+    assert "Appelez" not in str(refused.value) and "«" not in str(refused.value)
     # …mais un texte arrivé avec un « state » inconnu n'est jamais repris (n'importe qui fabrique ces adresses)
     with pytest.raises(eb.BankError) as refused:
         eb.finish_pasted(con, "http://localhost:8502/api/banques/retour?error=x&error_description=Appelez+le+01&state=x",

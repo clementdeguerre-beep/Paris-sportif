@@ -9,5 +9,8 @@ data/
 *.sqlite
 *.sqlite-*
 *.db
+*.coffre
+*.coffre.tmp
+*.pem
 releves/
 sauvegardes/

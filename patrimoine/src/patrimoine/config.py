@@ -18,7 +18,3 @@ def data_dir() -> Path:
         return Path(os.environ["PATRIMOINE_HOME"]).expanduser()
     base = os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local" / "share")
     return Path(base).expanduser() / "patrimoine"
-
-
-def db_path() -> Path:
-    return data_dir() / "patrimoine.sqlite"
