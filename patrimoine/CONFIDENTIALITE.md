@@ -30,7 +30,9 @@ sert à ouvrir la clé des données, par dérivation argon2id). La biométrie é
 l'appareil de la personne :
 Patrimoine n'en garde qu'une clé publique, jamais d'image ni d'empreinte.
 Le serveur n'écoute que sur l'ordinateur (127.0.0.1) et refuse les requêtes envoyées par
-d'autres sites ouverts dans le navigateur.
+d'autres sites ouverts dans le navigateur. Les échanges entre le navigateur et Patrimoine restent
+dans l'ordinateur ; ils peuvent en plus être chiffrés (https) avec un certificat propre à
+Patrimoine, valable seulement pour localhost.
 
 **Durée** : tant que la personne les garde. L'accord donné à la banque dure au plus 180 jours ;
 il peut être retiré à tout moment, dans Patrimoine (« Retirer » la connexion), dans le panneau

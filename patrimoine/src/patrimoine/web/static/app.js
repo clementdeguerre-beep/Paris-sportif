@@ -900,6 +900,10 @@ async function renderAccounts() {
 // vraiment d'y aller (un autre site peut ouvrir l'adresse de retour, pas faire croire à une connexion ratée)
 const BANK_TRIP = "patrimoine.banque.depart";
 const BANK_TRIP_MAX = 30 * 60 * 1000;
+// la banque renvoie elle-même vers Patrimoine : adresse http://localhost:8502/…, ou https://localhost:8502/… quand le
+// cadenas est actif (la page en cours est alors en https, donc le navigateur reconnaît le certificat)
+const autoReturn = () => state.bank.auto_return
+  || (location.protocol === "https:" && String(state.bank.redirect_url || "").startsWith(`${location.origin}/`));
 function noteBankTrip() { try { localStorage.setItem(BANK_TRIP, String(Date.now())); } catch { /* stockage indisponible */ } }
 function takeBankTrip() {
   let at = 0;
@@ -962,7 +966,7 @@ function openBankSetup() {
         <li>Crée un compte sur <a href="${esc(b.control_panel)}" target="_blank" rel="noopener">enablebanking.com</a>, puis une application avec l'environnement <b>Production</b>.</li>
         <li>Remplis le formulaire : nom <code>Patrimoine</code>, description <code>Tableau de bord personnel de mes comptes, usage non commercial</code> <button type="button" class="link-btn" data-copy="Tableau de bord personnel de mes comptes, usage non commercial">Copier</button>, ton adresse e-mail pour la protection des données, et ces deux pages :
           <br>politique de confidentialité <button type="button" class="link-btn" data-copy="${esc(b.privacy_url)}">Copier l'adresse</button> · conditions d'utilisation <button type="button" class="link-btn" data-copy="${esc(b.terms_url)}">Copier l'adresse</button></li>
-        <li>Adresse de redirection (« Redirect URL ») : <code>${esc(b.redirect_url)}</code> <button type="button" class="link-btn" data-copy="${esc(b.redirect_url)}">Copier</button>. Si le panneau refuse une adresse en http, mets la même en https : tu colleras alors l'adresse de retour à la main (c'est prévu).</li>
+        <li>Adresse de redirection (« Redirect URL ») : <code>${esc(b.redirect_url)}</code> <button type="button" class="link-btn" data-copy="${esc(b.redirect_url)}">Copier</button>. Si le panneau refuse une adresse en http, mets la même en https : tu colleras alors l'adresse de retour à la main (c'est prévu), sauf si tu actives le cadenas (Réglages, Connexion sécurisée) : le retour se fait alors tout seul.</li>
         <li>Laisse le panneau créer la clé dans le navigateur : un fichier <b>.pem</b> part dans tes Téléchargements. Garde-le, il ne peut pas être récupéré.</li>
         <li>Sur la page de l'application, clique <b>« Activate by linking accounts »</b> et relie <b>chacune</b> de tes banques (La Banque Postale, Crédit Agricole, Revolut) : une banque non reliée ici ne renverra aucun compte.</li>
         <li>Reviens ici et dépose le fichier .pem : l'identifiant se remplit tout seul.</li>
@@ -1071,7 +1075,7 @@ function openBankAdd(link = null, paste = null) {
     btn.disabled = true;
     try {
       const r = await api("/api/banques/connexion", { method: "POST", body: { name: btn.dataset.name, country: btn.dataset.country, link_id: link?.id || null, max_validity: Number(btn.dataset.validity) || null } });
-      if (state.bank.auto_return) { noteBankTrip(); location.href = r.url; return; }
+      if (autoReturn()) { noteBankTrip(); location.href = r.url; return; }
       showPasteStep(btn.dataset.name, r.url);
     } catch (err) { btn.disabled = false; fail(err); }
   });
@@ -1134,8 +1138,8 @@ async function openBankMap(linkId) {
 
 // ====================================================================== page : réglages
 async function renderSettings() {
-  const [settings, rules, lock, passkeys, events] = await Promise.all([api("/api/settings"), api("/api/rules"), api("/api/verrou"),
-    api("/api/verrou/biometrie"), api("/api/verrou/journal")]);
+  const [settings, rules, lock, passkeys, events, https] = await Promise.all([api("/api/settings"), api("/api/rules"), api("/api/verrou"),
+    api("/api/verrou/biometrie"), api("/api/verrou/journal"), api("/api/https")]);
   Verrou.setStatus(lock);
   const m = state.meta;
   const expenseCats = m.categories.filter((c) => c.kind === "depense");
@@ -1143,6 +1147,7 @@ async function renderSettings() {
   main().innerHTML = `
   <header class="page-head"><div><div class="kicker">Personnalisation</div><h1>Réglages</h1></div></header>
   ${securityCard(lock, passkeys, events)}
+  ${httpsCard(https)}
   <section class="grid cols-2">
     <form class="card" data-form="profile">
       <div class="card-head"><h2>Profil et objectifs</h2></div>
@@ -1215,8 +1220,50 @@ function securityCard(lock, passkeys, events = []) {
     ${lock.has_recovery ? "" : `<div class="note warn">${icon("alert")}<span>Aucun code de secours valable : sans lui, un code PIN oublié ou bloqué ne se récupère qu'en ligne de commande. Crée-en un.</span></div>`}
     ${events.length ? `<details class="journal"><summary>Journal de sécurité <span class="muted">(${events.length} derniers événements)</span></summary>
       <ul>${events.map((e) => `<li class="${/echec|bloque|desactive/.test(e.event) ? "bad" : ""}"><span class="num muted">${esc(new Date(e.at).toLocaleString("fr-FR", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }))}</span> ${esc(e.label)}${e.detail ? ` <span class="muted">· ${esc(e.detail)}</span>` : ""}</li>`).join("")}</ul></details>` : ""}
-    <div class="hint">Le code PIN n'est jamais enregistré : il ouvre la clé de tes données, chiffrées sur cet ordinateur (dérivation argon2id). Les actions sensibles (export, restauration, effacement, connexion bancaire, biométrie, verrouillage plus tardif) redemandent le PIN (ou la biométrie) au-delà d'une minute. 5 erreurs : blocage temporaire, de plus en plus long ; 10 erreurs : code de secours obligatoire. La biométrie passe par les clés d'accès de l'appareil (empreinte, visage, téléphone) : Patrimoine ne reçoit aucune donnée biométrique.${onLocalhost ? "" : " Elle fonctionne seulement à l'adresse http://localhost:8502."}</div>
+    <div class="hint">Le code PIN n'est jamais enregistré : il ouvre la clé de tes données, chiffrées sur cet ordinateur (dérivation argon2id). Les actions sensibles (export, restauration, effacement, connexion bancaire, biométrie, verrouillage plus tardif) redemandent le PIN (ou la biométrie) au-delà d'une minute. 5 erreurs : blocage temporaire, de plus en plus long ; 10 erreurs : code de secours obligatoire. La biométrie passe par les clés d'accès de l'appareil (empreinte, visage, téléphone) : Patrimoine ne reçoit aucune donnée biométrique.${onLocalhost ? "" : " Elle fonctionne seulement à l'adresse localhost:8502."}</div>
   </section>`;
+}
+// ---------------------------------------------------------------- cadenas (https://localhost, facultatif)
+const CERT_MANAGER = "chrome://certificate-manager";
+function httpsCard(h) {
+  const head = (badge) => `<div class="card-head"><h2>Connexion sécurisée</h2>${badge}</div>`;
+  const until = h.expires ? new Date(`${h.expires}T12:00:00`).toLocaleDateString("fr-FR", { day: "numeric", month: "long", year: "numeric" }) : "";
+  const about = h.active ? `<div class="hint">Certificat « ${esc(h.name)} », valable jusqu'au ${esc(until)}. Il ne vaut que pour localhost : Chrome le refuserait pour tout autre site, et la clé qui l'a signé a été détruite aussitôt (personne ne peut en signer d'autres). Empreinte SHA-256 : <span class="num">${esc(h.fingerprint)}</span></div>` : "";
+  if (location.protocol === "https:") {
+    return `<section class="card" id="cadenas">${head(`<span class="badge good">${icon("lock", 12)} Cadenas actif</span>`)}
+      <p class="muted" style="margin:0">Chrome reconnaît le certificat de Patrimoine : la page est chiffrée (https), avec le cadenas dans la barre d'adresse. L'adresse en http reste valable (lanceur, retour de la banque) et bascule ici d'elle-même.</p>
+      ${about}
+      <div class="actions"><button class="btn" data-action="https-off">${icon("trash", 16)} Désactiver</button></div>
+    </section>`;
+  }
+  if (!h.active || h.expired) {
+    return `<section class="card" id="cadenas">${head(h.expired ? '<span class="badge warning">Certificat expiré</span>' : '<span class="badge">Adresse en http</span>')}
+      <p class="muted" style="margin:0">Chrome écrit « connexion non sécurisée » devant toute adresse en http, même locale. Ici, rien ne passe par le réseau : Patrimoine et Chrome se parlent à l'intérieur de cet ordinateur. Pour avoir le cadenas quand même, Patrimoine crée son propre certificat, limité à localhost, que tu importes une fois dans Chrome.</p>
+      <div class="actions"><button class="btn primary" data-action="https-on">${icon("lock", 16)} ${h.expired ? "Créer un nouveau certificat" : "Activer le cadenas"}</button></div>
+    </section>`;
+  }
+  return `<section class="card" id="cadenas">${head('<span class="badge accent">À importer dans Chrome</span>')}
+    <ol class="steps">
+      <li><button type="button" class="btn small" data-action="https-download">${icon("download", 15)} Télécharger le certificat</button> : le fichier <b>Patrimoine-certificat.crt</b> arrive dans tes Téléchargements.</li>
+      <li>Ouvre un nouvel onglet et colle l'adresse <code>${CERT_MANAGER}</code> <button type="button" class="link-btn" data-copy="${CERT_MANAGER}">Copier</button> (Chrome ne l'ouvre pas depuis un lien).</li>
+      <li>Clique sur <b>Certificats locaux</b>, puis <b>Installé par vous</b>. En face de <b>Certificats approuvés</b>, clique sur <b>Importer</b> et choisis <b>Patrimoine-certificat.crt</b>. <span class="muted">Si ton écran est plus ancien : onglet <b>Autorités</b>, <b>Importer</b>, puis coche « Faire confiance à ce certificat pour identifier les sites Web ».</span></li>
+      <li>Reviens ici : <button type="button" class="btn small primary" data-action="https-check">${icon("check", 15)} Vérifier et passer en https</button> Patrimoine se rouvre alors en https : déverrouille-le comme d'habitude.</li>
+    </ol>
+    ${about}
+    <div class="actions"><button class="btn ghost" data-action="https-off">Annuler (supprimer le certificat)</button></div>
+  </section>`;
+}
+async function saveResponse(res, fallback) {
+  const blob = await res.blob();
+  const name = (res.headers.get("content-disposition") || "").match(/filename="([^"]+)"/)?.[1] || fallback;
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = name;
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
 }
 function pinModal({ title, steps, onDone }) {
   // pavé dans une fenêtre : une étape par code (actuel, nouveau, confirmation…)
@@ -1311,16 +1358,7 @@ async function exportBackup(el, retried = false) {
       return;
     }
     if (!res.ok) throw new Error(`Erreur ${res.status}`);
-    const blob = await res.blob();
-    const name = (res.headers.get("content-disposition") || "").match(/filename="([^"]+)"/)?.[1] || "patrimoine-sauvegarde.json";
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = name;
-    document.body.append(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 10000);
+    await saveResponse(res, "patrimoine-sauvegarde.json");
     toast("Sauvegarde téléchargée. Elle contient toutes tes données en clair : range-la en lieu sûr.");
   } finally { el.disabled = false; }
 }
@@ -1719,6 +1757,40 @@ const ACTIONS = {
   export: (el) => exportBackup(el),
   "pin-change": () => openPinChange(),
   "recovery-new": () => openRecoveryNew(),
+  "https-on": async (el) => {
+    el.disabled = true;
+    try {
+      await api("/api/https", { method: "POST", body: {} });
+      toast("Certificat créé : suis les étapes pour l'importer dans Chrome");
+      await renderPage(false);
+      document.getElementById("cadenas")?.scrollIntoView({ block: "center" });
+    } finally { el.disabled = false; }
+  },
+  "https-download": async (el) => {
+    el.disabled = true;
+    try {
+      const res = await fetch("/api/https/certificat", { headers: Verrou.authHeader(), cache: "no-store" });
+      if (res.status === 401) { Verrou.expired(); return; }
+      if (!res.ok) { let d = null; try { d = await res.json(); } catch { /* vide */ } throw new Error(d?.detail || `Erreur ${res.status}`); }
+      await saveResponse(res, "Patrimoine-certificat.crt");
+      toast("Certificat téléchargé : importe-le maintenant (étape 2)");
+    } finally { el.disabled = false; }
+  },
+  "https-check": async (el) => {
+    el.disabled = true;
+    try {
+      if (await Verrou.httpsReady()) { location.replace(Verrou.httpsHere("?cadenas=1")); return; }
+      toast("Chrome ne reconnaît pas encore le certificat : vérifie l'import (étape 3), puis réessaie.", "error");
+    } finally { el.disabled = false; }
+  },
+  "https-off": async () => {
+    const secure = location.protocol === "https:";
+    if (!(await confirmBox(`Désactiver le cadenas ? Patrimoine revient à l'adresse http://${esc(location.host)}${secure ? " et te redemandera ton code" : ""}. Tu pourras aussi retirer « Patrimoine – localhost » des certificats de Chrome (il ne sert alors plus à rien).`, { ok: "Désactiver" }))) return;
+    await api("/api/https", { method: "DELETE" });
+    if (secure) { location.replace(`http://${location.host}/#/reglages`); return; }
+    toast("Certificat supprimé");
+    renderPage(false);
+  },
   "bio-add": async (el) => {
     el.disabled = true;
     try {

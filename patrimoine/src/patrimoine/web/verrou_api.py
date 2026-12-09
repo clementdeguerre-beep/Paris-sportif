@@ -38,10 +38,11 @@ def confirmed(s: verrou.Session = Depends(session)) -> verrou.Session:
 
 
 def origin(request: Request) -> str:
-    """Origine attendue pour la biométrie : le port où ce serveur écoute vraiment (pas l'en-tête Host)."""
+    """Origine attendue pour la biométrie : le port où ce serveur écoute vraiment et le schéma de la connexion
+    (http, ou https avec le cadenas), jamais l'en-tête Host ni un en-tête X-Forwarded-* (ignorés, voir cli.py)."""
     verrou.check_host(request.headers.get("host", ""))
     server = request.scope.get("server") or ("localhost", 80)
-    return verrou.expected_origin(server[1] or 80)
+    return verrou.expected_origin(server[1] or 80, request.scope.get("scheme", "http"))
 
 
 def unlocked(con, result: dict) -> dict:

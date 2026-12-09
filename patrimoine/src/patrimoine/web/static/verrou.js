@@ -21,6 +21,7 @@ const Verrou = (() => {
   let activePad = null;
   let countdown = null;
   let autoBioTried = false;
+  let httpsTried = false;           // passage en https essayé une fois par chargement de page
   const root = () => document.getElementById("verrou");
   const escv = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
   const plural = (n, word) => `${n} ${word}${n > 1 ? "s" : ""}`;
@@ -263,7 +264,7 @@ const Verrou = (() => {
     if (err && err.status) return err.message;                       // refus du serveur, déjà expliqué
     switch (err && err.name) {
       case "NotAllowedError": return "Biométrie annulée ou non reconnue. Tape ton code PIN.";
-      case "SecurityError": return "La biométrie demande l'adresse http://localhost:8502. Tape ton code PIN.";
+      case "SecurityError": return "La biométrie demande l'adresse localhost:8502, sans avertissement de sécurité. Tape ton code PIN.";
       case "InvalidStateError": return "Cet appareil est déjà enregistré pour Patrimoine.";
       case "NotSupportedError": return "Cet appareil ne propose pas de biométrie compatible. Utilise ton code PIN.";
       default: return `${(err && err.message) || err} Utilise ton code PIN.`;
@@ -302,7 +303,7 @@ const Verrou = (() => {
   async function enroll() {
     const support = await bioSupport();
     if (!support.webauthn) throw new Error("Ce navigateur ne propose pas la biométrie (WebAuthn).");
-    if (!support.hostOk) throw new Error("La biométrie fonctionne seulement à l'adresse http://localhost:8502 : ouvre Patrimoine par son icône.");
+    if (!support.hostOk) throw new Error("La biométrie fonctionne seulement à l'adresse localhost:8502 : ouvre Patrimoine par son icône.");
     ceremony = true;
     try {
       const opts = await call("/api/verrou/biometrie/inscription/options", { method: "POST" });
@@ -373,7 +374,7 @@ const Verrou = (() => {
     if (!s.webauthn || !s.hostOk) {
       const r = screen({ title: "Code PIN enregistré",
         text: s.hostOk ? "Ce navigateur ne propose pas la biométrie : le code PIN suffira."
-          : "La biométrie fonctionne seulement à l'adresse http://localhost:8502 (pas 127.0.0.1). Tu pourras l'activer plus tard dans Réglages.",
+          : "La biométrie fonctionne seulement à l'adresse localhost:8502 (pas 127.0.0.1). Tu pourras l'activer plus tard dans Réglages.",
         body: '<button type="button" class="btn primary" data-v="go">Ouvrir Patrimoine</button>' });
       r.querySelector('[data-v="go"]').addEventListener("click", () => finish());
       return;
@@ -399,6 +400,21 @@ const Verrou = (() => {
       }
     });
   }
+  // ---------------------------------------------------------------- cadenas : passage en https
+  // La page ouverte en http (lanceur, favori, retour de la banque) passe en https seulement si le navigateur reconnaît
+  // le certificat de Patrimoine : sinon elle reste en http, sans avertissement ni blocage.
+  async function httpsReady() {
+    if (!["localhost", "127.0.0.1"].includes(location.hostname)) return false;
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), 3000);
+    try {
+      const r = await fetch(`https://${location.host}/api/https/sonde`, { mode: "cors", credentials: "omit", cache: "no-store", signal: ctl.signal });
+      return r.status === 204;
+    } catch { return false; } finally { clearTimeout(timer); }
+  }
+  const httpsHere = (search = location.search) => `https://${location.host}${location.pathname}${search}${location.hash}`;
+  const justSecured = () => new URLSearchParams(location.search).has("cadenas");
+
   async function showLock(message = "") {
     cover();
     try { status = await call("/api/verrou"); }
@@ -407,6 +423,14 @@ const Verrou = (() => {
         body: '<button type="button" class="btn primary" data-v="retry">Réessayer</button>' });
       r.querySelector('[data-v="retry"]').addEventListener("click", () => showLock(message));
       return;
+    }
+    if (!httpsTried && location.protocol === "http:" && status.https) {
+      httpsTried = true;
+      if (await httpsReady()) { location.replace(httpsHere()); return; }
+    }
+    if (justSecured() && location.protocol === "https:") {
+      history.replaceState(null, "", `${location.pathname}${location.hash}`);
+      message = "Connexion sécurisée (https) activée : déverrouille Patrimoine pour continuer.";
     }
     if (!status.configured) { setupPin(); return; }
     if (status.pin.disabled) { disabledScreen(); return; }
@@ -618,6 +642,8 @@ const Verrou = (() => {
     pinProblem,
     enroll,
     bioSupport,
+    httpsReady,
+    httpsHere,
     recoveryHTML,
     status: () => status,
     setStatus(s) { if (s) status = s; },

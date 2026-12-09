@@ -1,6 +1,6 @@
 """Verrouillage de l'interface : code PIN à 6 chiffres, code de secours et biométrie (WebAuthn).
 
-Ce que le verrou protège : l'accès à l'interface et à l'API (http://localhost:8502) par une autre
+Ce que le verrou protège : l'accès à l'interface et à l'API (localhost:8502) par une autre
 personne devant l'ordinateur déverrouillé, ou par un programme qui appellerait l'API ; et, avec le coffre
 (coffre.py), les fichiers eux-mêmes : les données financières et la clé Enable Banking sont chiffrées sur le
 disque avec une clé que seuls le PIN et le code de secours ouvrent.
@@ -41,7 +41,7 @@ from argon2.low_level import Type, hash_secret_raw
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from patrimoine import coffre, config, db
+from patrimoine import cadenas, coffre, config, db
 
 log = logging.getLogger("patrimoine.verrou")
 
@@ -338,7 +338,8 @@ def status(con: sqlite3.Connection) -> dict:
             # code de secours qui vient de servir : plus disponible (un nouveau vient avec le nouveau PIN)
             "has_recovery": bool(row["recovery_slot"] or row["recovery_hash"]) and not _recovery_in_progress(),
             "recovery_wait": max(0, int(round(row["recovery_blocked_until"] - now()))),
-            "vault_open": coffre.is_open()}
+            "vault_open": coffre.is_open(),
+            "https": cadenas.context() is not None}       # cadenas : la page passe en https si le navigateur le reconnaît
 
 
 def update_settings(con: sqlite3.Connection, session: "Session | None" = None, *, idle_minutes: int | None = None,
@@ -854,16 +855,17 @@ def _take_challenge(credential: dict, purpose: str) -> bytes:
     return challenge
 
 
-def expected_origin(port: int) -> str:
-    """Origine attendue dans la réponse du navigateur : http://localhost et le port où CE serveur écoute.
-    Jamais déduite de l'en-tête Host, que n'importe quel programme peut falsifier (une page piégée sur un
-    autre port de localhost pourrait sinon faire valider sa propre réponse biométrique)."""
-    return f"http://{RP_ID}:{int(port)}"
+def expected_origin(port: int, scheme: str = "http") -> str:
+    """Origine attendue dans la réponse du navigateur : localhost, le port où CE serveur écoute et le schéma de la
+    connexion elle-même (https si elle est chiffrée, voir web/aiguillage.py). Jamais déduite de l'en-tête Host, que
+    n'importe quel programme peut falsifier (une page piégée sur un autre port de localhost pourrait sinon faire
+    valider sa propre réponse biométrique)."""
+    return f"{'https' if scheme == 'https' else 'http'}://{RP_ID}:{int(port)}"
 
 
 def check_host(host: str) -> None:
     if (host or "").split(":")[0] != RP_ID:
-        raise LockError(400, f"La biométrie fonctionne seulement à l'adresse http://localhost (pas {host}).")
+        raise LockError(400, f"La biométrie fonctionne seulement à l'adresse localhost (pas {host}).")
 
 
 def list_passkeys(con: sqlite3.Connection) -> list[dict]:

@@ -60,7 +60,8 @@ toute donnée sans déverrouillage, pas seulement l'écran.
 - **Biométrie** (facultative) : empreinte ou visage reconnus par l'appareil (capteur du Chromebook,
   Windows Hello, Touch ID) ou ton téléphone (Face ID, empreinte), grâce aux clés d'accès du
   navigateur (WebAuthn). La donnée biométrique ne quitte jamais l'appareil : Patrimoine ne garde
-  qu'une clé publique. Elle ne marche qu'à l'adresse `http://localhost:8502` ; si elle échoue ou
+  qu'une clé publique. Elle ne marche qu'à l'adresse `localhost:8502` (en http, ou en https avec le
+  cadenas : la même biométrie sert aux deux) ; si elle échoue ou
   n'existe pas, le PIN reste proposé. Après un redémarrage de l'application, le **premier**
   déverrouillage se fait avec le PIN (comme un téléphone) : la biométrie prouve que c'est toi, mais
   n'ouvre pas les données chiffrées.
@@ -130,6 +131,43 @@ Limites à connaître :
 - L'ancienne base en clair est supprimée, mais le disque peut en garder des traces jusqu'à ce que la
   place soit réutilisée. Session fermée, ChromeOS chiffre l'ensemble de tes fichiers.
 
+## Connexion sécurisée (cadenas, facultatif)
+
+Chrome écrit « Votre connexion à ce site n'est pas sécurisée » devant **toute** adresse en `http://`,
+même `localhost`. Pour Patrimoine, ce n'est pas un danger : `localhost` désigne l'ordinateur
+lui-même, le serveur n'écoute que sur 127.0.0.1, et rien ne passe par le réseau. Pour avoir quand
+même le cadenas, Patrimoine peut servir la même adresse en `https://` avec son propre certificat :
+
+1. **Réglages → Connexion sécurisée → Activer le cadenas** : Patrimoine crée son certificat.
+2. **Télécharger le certificat** : `Patrimoine-certificat.crt` arrive dans les Téléchargements.
+3. Dans un nouvel onglet, colle `chrome://certificate-manager` (Chrome ne l'ouvre pas depuis un
+   lien), clique sur **Certificats locaux**, puis **Installé par vous** ; en face de **Certificats
+   approuvés**, clique sur **Importer** et choisis le fichier. Sur un écran plus ancien : onglet
+   **Autorités**, **Importer**, puis coche « Faire confiance à ce certificat pour identifier les
+   sites Web ».
+4. Reviens dans Patrimoine : **Vérifier et passer en https**. L'application se rouvre à
+   `https://localhost:8502`, cadenas compris : déverrouille-la comme d'habitude.
+
+Ensuite, rien d'autre ne change : `http://localhost:8502` (lanceur, favoris, retour de la banque)
+reste valable et bascule tout seul en https dès que Chrome reconnaît le certificat ; s'il ne le
+reconnaît pas (certificat retiré, autre navigateur), Patrimoine reste simplement en http. La
+biométrie déjà enregistrée marche aux deux adresses.
+
+Ce que vaut ce certificat :
+
+- Il ne sert qu'à `localhost` (et 127.0.0.1, ::1) : l'autorité qui l'a signé porte une **contrainte
+  de noms**, et Chrome refuse tout certificat qu'elle signerait pour un autre site (vérifié avec
+  Chromium).
+- La clé de cette autorité est **détruite aussitôt après la signature**, sans jamais être écrite sur
+  le disque : personne, pas même Patrimoine, ne peut plus rien signer avec elle.
+- La clé du serveur (`https/serveur.key` dans le dossier des données, lisible par toi seul) reste sur
+  l'ordinateur ; même copiée, elle ne permet que de se faire passer pour `localhost`.
+- Avant de proposer le fichier à importer, Patrimoine vérifie que l'autorité enregistrée est bien la
+  sienne, avec ses contraintes : un fichier remplacé par un autre programme est refusé.
+- Valable 10 ans. **Désactiver** (même carte) supprime le certificat et revient au http ; tu peux
+  aussi retirer « Patrimoine – localhost » des certificats de Chrome (laissé là, il ne sert plus à
+  rien). Un nouveau certificat (désactiver puis réactiver) est à importer de nouveau.
+
 ## Les pages
 
 | Page | Contenu |
@@ -189,8 +227,9 @@ n'accepte plus de nouvelles inscriptions depuis juillet 2025.
    conditions d'utilisation de [CONFIDENTIALITE.md](CONFIDENTIALITE.md) (adresses à copier dans
    l'assistant de l'application).
 2. Déclare l'adresse de retour `http://localhost:8502/api/banques/retour` (bouton Copier dans
-   l'application). Si le panneau exige une adresse en https, déclare la même en https : après
-   l'accord de la banque, la page ne s'affichera pas ; colle alors son adresse dans « La banque t'a
+   l'application). Si le panneau exige une adresse en https, déclare la même en https : avec le
+   cadenas activé (voir « Connexion sécurisée »), le retour se fait tout seul ; sans lui, après
+   l'accord de la banque, la page ne s'affichera pas : colle alors son adresse dans « La banque t'a
    renvoyé vers une page qui ne s'affiche pas ? ».
 3. Laisse le panneau créer la clé : le fichier `.pem` (nommé d'après l'identifiant de
    l'application) arrive dans les Téléchargements. Garde-le : il ne peut pas être récupéré.
@@ -259,7 +298,7 @@ sans rien modifier.
 | `patrimoine info` | Emplacement des données, nombre de comptes et d'opérations — demande le PIN |
 | `patrimoine verrou etat` | État du verrou (PIN actif ou bloqué, biométrie, délai d'inactivité) |
 | `patrimoine verrou reinitialiser` | Codes perdus : efface PIN, code de secours, biométrie **et les données chiffrées** (application arrêtée) |
-| `pytest` | Lance les tests (formats de banques, classement, calculs, API, verrou et biométrie, connexion Enable Banking contre une fausse API) |
+| `pytest` | Lance les tests (formats de banques, classement, calculs, API, verrou et biométrie, connexion sécurisée, connexion Enable Banking contre une fausse API) |
 
 La variable `PATRIMOINE_HOME` change le dossier des données (utile pour essayer sans toucher aux
 vraies).
@@ -277,12 +316,14 @@ src/patrimoine/
   demo.py                données de démonstration
   db.py, config.py       bases SQLite (montants en centimes) et emplacement des données
   coffre.py              base chiffrée sur le disque (AES-256-GCM), ouverte en mémoire après déverrouillage
+  cadenas.py             certificat https facultatif (autorité limitée à localhost, clé détruite après signature)
   verrou.py              code PIN et code de secours (clé des données enveloppée, argon2id), blocages,
                          sessions, biométrie (WebAuthn)
   web/api.py             API JSON (FastAPI), écoute sur 127.0.0.1
   web/guard.py           garde de toutes les routes : verrou, anti-CSRF, sondes d'autres sites, taille des
                          requêtes, en-têtes de sécurité
   web/verrou_api.py      routes du verrouillage (/api/verrou/…)
+  web/aiguillage.py      un seul port pour http et https : chaque connexion est aiguillée selon son 1er octet
   web/static/            interface (HTML, CSS, JavaScript sans bibliothèque, graphiques SVG) ; verrou.js : écran de verrouillage
 requirements.lock        dépendances figées avec leurs empreintes (installation vérifiée)
 ```

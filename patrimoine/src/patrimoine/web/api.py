@@ -27,7 +27,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from patrimoine import __version__, analytics, coffre, config, db, demo, store, verrou
+from patrimoine import __version__, analytics, cadenas, coffre, config, db, demo, store, verrou
 from patrimoine import categories as cats
 from patrimoine.importers import csvbank
 from patrimoine.sync import enablebanking as eb
@@ -179,6 +179,47 @@ def index() -> HTMLResponse:
 @app.get("/api/health")
 def health() -> dict:
     return {"ok": True, "version": VERSION}
+
+
+# --------------------------------------------------------------------------- cadenas (https://localhost, facultatif)
+@app.get("/api/https/sonde")
+def https_probe(request: Request) -> Response:
+    """Réponse vide, en https seulement : si la page http://localhost:8502 la reçoit, le navigateur reconnaît le
+    certificat et la page peut passer en https sans tomber sur un avertissement (guard.https_probe)."""
+    if request.url.scheme != "https":
+        raise HTTPException(404, "Introuvable")
+    return Response(status_code=204, headers={"Access-Control-Allow-Origin": f"http://{request.headers.get('host', '')}",
+                                              "Vary": "Origin"})
+
+
+@app.get("/api/https")
+def https_state() -> dict:
+    return cadenas.state()
+
+
+@app.post("/api/https")
+def https_create() -> dict:
+    """Crée le certificat (autorité à usage unique, limitée à localhost) : à importer ensuite dans le navigateur."""
+    return cadenas.create()
+
+
+@app.delete("/api/https")
+def https_remove() -> dict:
+    cadenas.remove()
+    return cadenas.state()
+
+
+@app.get("/api/https/certificat")
+def https_authority() -> Response:
+    """L'autorité à importer dans le navigateur (certificat public, sans clé), vérifiée avant chaque envoi."""
+    try:
+        pem = cadenas.authority_pem()
+    except FileNotFoundError:
+        raise HTTPException(404, "Pas de certificat : active d'abord le cadenas.")
+    except ValueError as exc:
+        raise HTTPException(409, str(exc))
+    return Response(pem, media_type="application/x-x509-ca-cert",
+                    headers={"Content-Disposition": f'attachment; filename="{cadenas.FILENAME}"'})
 
 
 @app.get("/api/meta")

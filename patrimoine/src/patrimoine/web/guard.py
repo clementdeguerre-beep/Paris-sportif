@@ -46,6 +46,7 @@ PUBLIC = {
     ("POST", "/api/verrou/biometrie/verifier"),
     ("POST", "/api/verrou/verrouiller"),              # ferme la session du jeton présenté
     ("GET", "/api/banques/retour"),                   # retour de la banque : jeton « state » à usage unique
+    ("GET", "/api/https/sonde"),                      # cadenas : réponse vide, voir https_probe()
 }
 # après le code de secours, la session sert seulement à choisir le nouveau PIN
 MUST_CHANGE_ALLOWED = {"/api/verrou", "/api/verrou/changer", "/api/verrou/actif", "/api/verrou/session",
@@ -80,6 +81,15 @@ def cross_site(headers: Headers) -> bool:
             or bool(origin and origin not in (f"http://{host}", f"https://{host}")))
 
 
+def https_probe(scope, headers: Headers) -> bool:
+    """Sonde du cadenas (cadenas.py) : la page http://localhost:8502 vérifie que le navigateur reconnaît le certificat
+    en appelant https://localhost:8502/api/https/sonde. Pour le navigateur, http et https sont deux « sites »
+    différents : c'est la seule requête d'un autre site acceptée, seulement en https, seulement depuis la même adresse
+    en http (l'en-tête Origin est posé par le navigateur, une page ne peut pas le choisir)."""
+    return (scope["method"] == "GET" and scope["path"] == "/api/https/sonde" and scope.get("scheme") == "https"
+            and headers.get("origin") == f"http://{headers.get('host', '')}")
+
+
 class Guard:
     def __init__(self, app):
         self.app = app
@@ -107,7 +117,7 @@ class Guard:
             return await refuse(400, "Requête refusée : adresse invalide.")
         if method not in SAFE_METHODS and cross_site(headers):
             return await refuse(403, "Requête refusée : elle ne vient pas de l'application Patrimoine.")
-        if foreign_subrequest(headers):
+        if foreign_subrequest(headers) and not https_probe(scope, headers):
             return await refuse(403, "Requête refusée : elle vient d'un autre site.")
 
         public = (method, path) in PUBLIC
