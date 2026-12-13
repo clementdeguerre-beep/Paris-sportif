@@ -1,0 +1,176 @@
+# Garde-fous de sécurité de Patrimoine : bloquent une modification qui ferait fuiter un secret, introduirait une
+# faille connue (code, workflows, dépendances) ou casserait les tests de sécurité. Un échec apparaît en rouge sur
+# le commit ou la pull request, et GitHub prévient par e-mail.
+#
+#   dépôt     : aucun secret dans tout l'historique, toutes branches confondues (gitleaks) ; workflows de
+#               Patrimoine et configuration Dependabot sans faille connue (zizmor) ; outils de la CI sans faille
+#   analyse   : code Python de Patrimoine (bandit) ; dépendances figées de l'application et des tests (pip-audit)
+#   tests     : toute la suite de tests (verrou, attaques rejouées, audit n° 4) sous Python 3.11 et 3.13
+#   codeql    : analyse approfondie du Python et du JavaScript (résultats dans l'onglet Security)
+#
+# Aucun secret n'est utilisé : le jeton de GitHub est en lecture seule, sauf l'envoi des résultats de CodeQL.
+# Les actions sont épinglées par empreinte de commit et les outils par empreinte de paquet (.github/securite/).
+#
+# Quand : à chaque modification de Patrimoine ou des workflows, chaque lundi matin, ou à la main (onglet Actions).
+# GitHub ne lance les tâches planifiées que depuis la branche par défaut : ce même fichier y est présent, et la
+# tâche du lundi y vérifie la branche où vit Patrimoine.
+name: Garde-fous sécurité (Patrimoine)
+
+on:
+  push:
+    paths:
+      - "patrimoine/**"
+      - ".github/**"
+  pull_request:
+    paths:
+      - "patrimoine/**"
+      - ".github/**"
+  schedule:
+    - cron: "43 5 * * 1"          # lundi 5 h 43 UTC (6 h 43 à Paris en hiver)
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: securite-patrimoine-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PATRIMOINE_BRANCH: claude/magical-cray-hh3qpu
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+  PIP_NO_INPUT: "1"
+
+jobs:
+  depot:
+    name: Secrets et workflows
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          fetch-depth: 0                 # tout l'historique de toutes les branches
+          persist-credentials: false
+      - name: gitleaks (version figée, empreinte vérifiée)
+        env:
+          GITLEAKS_VERSION: "8.28.0"
+          GITLEAKS_SHA256: a65b5253807a68ac0cafa4414031fd740aeb55f54fb7e55f386acb52e6a840eb
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/gitleaks.tar.gz" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          echo "${GITLEAKS_SHA256}  $RUNNER_TEMP/gitleaks.tar.gz" | sha256sum --check --strict
+          tar -xzf "$RUNNER_TEMP/gitleaks.tar.gz" -C "$RUNNER_TEMP" gitleaks
+      - name: Aucun secret dans l'historique (toutes les branches)
+        run: |
+          echo "Commits examinés : $(git rev-list --all --count)"
+          "$RUNNER_TEMP/gitleaks" git --log-opts="--all" --redact --no-banner --exit-code 1 .
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.11"
+      - name: Outils de la CI (versions figées par empreinte)
+        run: |
+          python -m venv "$RUNNER_TEMP/outils"
+          "$RUNNER_TEMP/outils/bin/python" -m pip install --require-hashes -r .github/securite/requirements-ci.lock
+      - name: Workflows de Patrimoine et Dependabot (zizmor)
+        env:
+          GH_TOKEN: ${{ github.token }}      # lecture seule : vérifie aussi les actions épinglées auprès de GitHub
+        run: |
+          "$RUNNER_TEMP/outils/bin/zizmor" --min-severity low \
+            .github/workflows/audit-patrimoine.yml .github/workflows/securite-patrimoine.yml .github/dependabot.yml
+      - name: Outils de la CI sans faille connue (pip-audit)
+        run: |
+          "$RUNNER_TEMP/outils/bin/pip-audit" --strict --progress-spinner off --require-hashes --disable-pip \
+            -r .github/securite/requirements-ci.lock
+
+  analyse:
+    name: Code et dépendances
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      # tâche planifiée (lancée depuis la branche par défaut) ou branche sans Patrimoine : on vérifie sa branche
+      - name: Branche de Patrimoine
+        if: ${{ github.event_name == 'schedule' || hashFiles('patrimoine/requirements.lock') == '' }}
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          ref: ${{ env.PATRIMOINE_BRANCH }}
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.11"
+      - name: Outils de la CI (versions figées par empreinte)
+        run: |
+          python -m venv "$RUNNER_TEMP/outils"
+          "$RUNNER_TEMP/outils/bin/python" -m pip install --require-hashes -r .github/securite/requirements-ci.lock
+      - name: Code Python (bandit, gravité moyenne ou haute)
+        working-directory: patrimoine
+        run: |
+          echo "Branche vérifiée : $(git rev-parse --abbrev-ref HEAD) ($(git rev-parse --short HEAD))"
+          "$RUNNER_TEMP/outils/bin/bandit" -r src -ll
+      - name: Dépendances figées sans faille connue (pip-audit)
+        working-directory: patrimoine
+        run: |
+          for lock in requirements.lock requirements-test.lock; do
+            echo "== $lock"
+            "$RUNNER_TEMP/outils/bin/pip-audit" --strict --progress-spinner off --require-hashes --disable-pip -r "$lock"
+          done
+
+  tests:
+    name: Tests (Python ${{ matrix.python }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.13"]         # Chromebook (Debian 12) et version récente
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - name: Branche de Patrimoine
+        if: ${{ github.event_name == 'schedule' || hashFiles('patrimoine/requirements.lock') == '' }}
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          ref: ${{ env.PATRIMOINE_BRANCH }}
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Dépendances figées (empreintes exigées)
+        working-directory: patrimoine
+        run: |
+          python -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/python" -m pip install --require-hashes -r requirements.lock
+          "$RUNNER_TEMP/venv/bin/python" -m pip install --require-hashes -r requirements-test.lock
+      - name: Tests de sécurité et de fonctionnement
+        working-directory: patrimoine
+        env:
+          PATRIMOINE_NO_AUTOSYNC: "1"
+        run: |
+          "$RUNNER_TEMP/venv/bin/python" -m pytest -q -p no:cacheprovider
+
+  codeql:
+    name: CodeQL (Python et JavaScript)
+    # seulement sur la branche de Patrimoine, pour que les alertes correspondent au code analysé
+    if: ${{ github.ref == 'refs/heads/claude/magical-cray-hh3qpu' && github.event_name != 'schedule' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      security-events: write             # envoi des résultats dans l'onglet Security
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        with:
+          languages: python, javascript-typescript
+          build-mode: none
+          config: |
+            paths:
+              - patrimoine/src
+      - uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        with:
+          category: patrimoine
