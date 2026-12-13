@@ -1,0 +1,6 @@
+# Outils d'analyse de la CI de Patrimoine (analyse statique, audit des dépendances et des workflows), installés
+# dans un environnement séparé de celui de l'application. Liste figée par empreinte dans requirements-ci.lock :
+#   pip-compile --generate-hashes --allow-unsafe -o requirements-ci.lock requirements-ci.in
+bandit==1.9.4
+pip-audit==2.10.1
+zizmor==1.33.1
