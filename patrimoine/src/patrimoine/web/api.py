@@ -16,7 +16,7 @@ import time
 from contextlib import asynccontextmanager
 from datetime import date
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from typing import Annotated
 
@@ -24,7 +24,7 @@ from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from patrimoine import __version__, analytics, cadenas, coffre, config, db, demo, store, verrou
@@ -33,6 +33,7 @@ from patrimoine.importers import csvbank
 from patrimoine.sync import enablebanking as eb
 from patrimoine.web import verrou_api
 from patrimoine.web.guard import Guard
+from patrimoine.web.schemas import Strict
 from patrimoine.web.verrou_api import confirmed, session as current_session
 
 log = logging.getLogger("patrimoine")
@@ -42,10 +43,17 @@ PROJECT = Path(__file__).resolve().parents[3]
 MAX_UPLOAD = 15 * 1024 * 1024
 
 
+GIT = ("/usr/bin/git", "/bin/git", "/usr/local/bin/git", "/opt/homebrew/bin/git")
+
+
 def code_version() -> str:
-    """Identifiant de la version du code (commit git), comparé par scripts/lancer.sh."""
+    """Identifiant de la version du code (commit git), comparé par scripts/lancer.sh. git est cherché à des
+    emplacements fixes, pas dans le PATH : un « git » posé dans un dossier du PATH ne serait pas lancé."""
+    git = next((g for g in GIT if os.path.isfile(g) and os.access(g, os.X_OK)), None)
+    if git is None:
+        return __version__
     try:
-        out = subprocess.run(["git", "log", "-1", "--format=%h", "--", "src", "pyproject.toml", "scripts"],
+        out = subprocess.run([git, "log", "-1", "--format=%h", "--", "src", "pyproject.toml", "scripts"],
                              cwd=PROJECT, capture_output=True, text=True, timeout=5)
         if out.returncode == 0 and out.stdout.strip():
             return out.stdout.strip()
@@ -279,7 +287,7 @@ def transactions(month: Month = None, q: Annotated[str, Query(max_length=200)] =
                                    limit=max(1, min(limit, 1000)), offset=max(offset, 0))
 
 
-class TxPatch(BaseModel):
+class TxPatch(Strict):
     category: str | None = Field(default=None, max_length=40)
     note: str | None = Field(default=None, max_length=500)
 
@@ -298,7 +306,7 @@ def remove_transaction(tx_id: int, con=Depends(get_con)) -> dict:
     return {"ok": True}
 
 
-class TxNew(BaseModel):
+class TxNew(Strict):
     account_id: int
     date: str = Field(max_length=10)
     label: str = Field(max_length=300)
@@ -320,7 +328,7 @@ def new_transaction(body: TxNew, con=Depends(get_con)) -> dict:
 
 
 # --------------------------------------------------------------------------- règles
-class RuleNew(BaseModel):
+class RuleNew(Strict):
     pattern: str = Field(max_length=100)
     category: str = Field(max_length=40)
     apply: bool = True
@@ -345,7 +353,7 @@ def remove_rule(rule_id: int, con=Depends(get_con)) -> dict:
 
 
 # --------------------------------------------------------------------------- comptes
-class AccountIn(BaseModel):
+class AccountIn(Strict):
     name: str | None = Field(default=None, max_length=80)
     institution: str | None = Field(default=None, max_length=80)
     type: str | None = Field(default=None, max_length=20)
@@ -390,7 +398,7 @@ def remove_account(account_id: int, s=Depends(current_session), con=Depends(get_
 
 
 # --------------------------------------------------------------------------- import de relevés
-class ImportIn(BaseModel):
+class ImportIn(Strict):
     filename: str = Field(default="", max_length=255)
     content: str                      # fichier encodé en base64 (taille bornée par guard.py)
     mapping: dict[str, int | None] | None = Field(default=None, max_length=20)
@@ -427,7 +435,7 @@ def _count_new(con, account_id: int | None, rows: list[csvbank.Row]) -> int | No
 
 
 @app.post("/api/import/preview")
-def import_preview(body: ImportIn, con=Depends(get_con)) -> dict:
+def import_preview(body: ImportIn, con=Depends(get_ro)) -> dict:
     data = _decode_upload(body)
     try:
         res = csvbank.parse(data, body.mapping)
@@ -483,7 +491,7 @@ def import_commit(body: ImportIn, con=Depends(get_con)) -> dict:
 
 
 # --------------------------------------------------------------------------- placements
-class HoldingIn(BaseModel):
+class HoldingIn(Strict):
     account_id: int
     name: str = Field(default="", max_length=120)
     code: str = Field(default="", max_length=30)
@@ -519,7 +527,7 @@ def remove_holding(holding_id: int, con=Depends(get_con)) -> dict:
 
 
 # --------------------------------------------------------------------------- objectifs
-class GoalIn(BaseModel):
+class GoalIn(Strict):
     name: str = Field(max_length=80)
     target: Money
     saved: Money | None = 0
@@ -595,7 +603,7 @@ def restore(body: dict[str, Any], _s=Depends(confirmed), con=Depends(get_con)) -
     return {"restored": restored}
 
 
-class DemoIn(BaseModel):
+class DemoIn(Strict):
     confirm: str = ""
 
 
@@ -611,7 +619,7 @@ def load_demo(body: DemoIn, s=Depends(current_session), con=Depends(get_con)) ->
     return demo.load_demo(con)
 
 
-class WipeIn(BaseModel):
+class WipeIn(Strict):
     confirm: str
 
 
@@ -649,7 +657,7 @@ def banques(con=Depends(get_ro)) -> dict:
     return eb.overview(con)
 
 
-class BankConfigIn(BaseModel):
+class BankConfigIn(Strict):
     app_id: str = Field(max_length=64)
     private_key: str | None = Field(default=None, max_length=20000)
     redirect_url: str = Field(default="", max_length=300)
@@ -680,11 +688,12 @@ def bank_forget(_s=Depends(confirmed), con=Depends(get_con)) -> dict:
 
 
 _aspsp_cache: dict[str, list] = {}
+COUNTRY = r"^[A-Za-z]{2}$"         # code pays ISO à deux lettres : rien d'autre ne part vers la banque
 
 
 @app.get("/api/banques/aspsps")
-def bank_list(country: Annotated[str, Query(max_length=3)] = "FR", con=Depends(get_ro)) -> list[dict]:
-    country = country.upper()[:2]
+def bank_list(country: Annotated[str, Query(pattern=COUNTRY)] = "FR", con=Depends(get_ro)) -> list[dict]:
+    country = country.upper()
     if country not in _aspsp_cache:
         try:
             items = eb.client_for(con).aspsps(country)
@@ -701,9 +710,9 @@ def bank_list(country: Annotated[str, Query(max_length=3)] = "FR", con=Depends(g
     return _aspsp_cache[country]
 
 
-class BankConnectIn(BaseModel):
+class BankConnectIn(Strict):
     name: str = Field(max_length=200)
-    country: str = Field(max_length=3)
+    country: str = Field(pattern=COUNTRY)
     link_id: int | None = None
     max_validity: int | None = Field(default=None, ge=0, le=10**9)
 
@@ -773,7 +782,7 @@ def bank_return_result(key: str) -> dict:
     return item[1]
 
 
-class BankPasteIn(BaseModel):
+class BankPasteIn(Strict):
     url: str = Field(max_length=4096)
 
 
@@ -786,22 +795,30 @@ def bank_return_pasted(body: BankPasteIn, con=Depends(get_con)) -> dict:
         raise _bank(exc) from exc
 
 
-class BankMapIn(BaseModel):
+class BankChoiceIn(Strict):
+    """Un compte bancaire et sa destination : un compte existant (son numéro), « new » ou « none »."""
+    uid: str = Field(min_length=1, max_length=200)
+    account_id: int | Literal["new", "none", ""] | None = None
+    name: str | None = Field(default=None, max_length=80)
+    type: str | None = Field(default=None, max_length=20)
+
+
+class BankMapIn(Strict):
     link_id: int
-    accounts: list[dict[str, Any]] = Field(max_length=50)
+    accounts: list[BankChoiceIn] = Field(max_length=50)
 
 
 @app.post("/api/banques/comptes")
 def bank_map(body: BankMapIn, con=Depends(get_con)) -> dict:
     try:
-        eb.map_accounts(con, body.accounts)
+        eb.map_accounts(con, [a.model_dump() for a in body.accounts])
         with _sync_lock:
             return eb.sync(con, eb.client_for(con), link_id=body.link_id)
     except (eb.BankError, KeyError, ValueError) as exc:
         raise _bank(exc) from exc
 
 
-class BankSyncIn(BaseModel):
+class BankSyncIn(Strict):
     link_id: int | None = None
 
 

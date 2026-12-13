@@ -55,6 +55,7 @@ def fresh_lock(monkeypatch):
     coffre.close()
     verrou.close_all_sessions()
     verrou.invalidate_policy()
+    verrou.forget_waits()
     yield
     coffre.close()                       # comme un arrêt de l'application : dernier enregistrement, clé oubliée
     verrou.close_all_sessions()

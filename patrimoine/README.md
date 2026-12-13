@@ -39,6 +39,12 @@ patrimoine dashboard          # http://localhost:8502
 refusé à l'installation. Pour le régénérer : `uv pip compile pyproject.toml --universal --python-version 3.11
 --generate-hashes -o requirements.lock`.
 
+Tests : `pip install --require-hashes -r requirements-test.lock`, puis `python -m pytest`. Sur GitHub, chaque
+modification de Patrimoine passe des **garde-fous automatiques** (workflow « Garde-fous sécurité (Patrimoine) ») :
+recherche de secrets dans tout l'historique (gitleaks), analyse du code (bandit, CodeQL) et des workflows (zizmor),
+failles connues des dépendances (pip-audit) et tests de sécurité sous Python 3.11 et 3.13. Un échec bloque et
+GitHub prévient par e-mail. Les outils de la CI sont figés par empreinte dans `.github/securite/`.
+
 Au premier lancement, l'application demande de **choisir un code PIN** (voir « Verrouillage »),
 puis la page d'accueil propose de connecter une banque, d'importer un relevé ou de **découvrir
 l'application avec des données de démonstration** (un an de vie financière fictive).
@@ -50,8 +56,9 @@ et aucun programme ne peut lire les données par l'API sans le code. C'est le se
 toute donnée sans déverrouillage, pas seulement l'écran.
 
 - **Code PIN à 6 chiffres**, choisi au premier lancement. Les codes trop faciles sont refusés
-  (123456, 111111, 121212, 123321, motifs du clavier, dates comme 150389…). Il n'est jamais
-  enregistré : il sert à ouvrir la clé de tes données chiffrées (voir « Chiffrement » ci-dessous).
+  (123456, 111111, 121212, 123321, motifs du pavé comme 852456 ou 135246, dates comme 150389, codes
+  les plus fréquents des listes de mots de passe divulgués…). Il n'est jamais enregistré : il sert à
+  ouvrir la clé de tes données chiffrées (voir « Chiffrement » ci-dessous).
 - **Code de secours** (16 caractères), affiché une seule fois à la création : note-le sur papier ou
   dans un gestionnaire de mots de passe. Il sert si tu oublies le PIN ou s'il est bloqué. Après
   usage, tu choisis un nouveau PIN et un nouveau code de secours t'est donné (l'ancien ne marche
@@ -62,15 +69,26 @@ toute donnée sans déverrouillage, pas seulement l'écran.
   navigateur (WebAuthn). La donnée biométrique ne quitte jamais l'appareil : Patrimoine ne garde
   qu'une clé publique. Elle ne marche qu'à l'adresse `localhost:8502` (en http, ou en https avec le
   cadenas : la même biométrie sert aux deux) ; si elle échoue ou
-  n'existe pas, le PIN reste proposé. Après un redémarrage de l'application, le **premier**
-  déverrouillage se fait avec le PIN (comme un téléphone) : la biométrie prouve que c'est toi, mais
-  n'ouvre pas les données chiffrées.
-- **Essais limités** : après 5 erreurs, attente de 30 s, puis 1 min, 5 min, 15 min, 1 h ; à la
-  10e erreur, le PIN est bloqué et seuls le code de secours ou la biométrie déverrouillent. Les
-  compteurs sont gardés même si l'application redémarre.
+  n'existe pas, le PIN reste proposé. **Après un redémarrage** de l'application, la biométrie ouvre
+  aussi les données chiffrées si l'appareil sait calculer un secret propre à Patrimoine (extension
+  « PRF » des clés d'accès : Gestionnaire de mots de passe de Google, Windows Hello récent, la
+  plupart des clés de sécurité…). Ce secret est calculé par l'appareil après l'empreinte ou le
+  visage, n'est jamais enregistré, et ouvre une enveloppe de la clé des données réservée à cet
+  appareil. Sinon, le premier déverrouillage après un redémarrage se fait avec le PIN (comme un
+  téléphone). **Réglages → Verrouillage** indique, pour chaque appareil, s'il ouvre les données après
+  un redémarrage ; un appareil ajouté avant cette version le fait après sa prochaine utilisation s'il
+  en est capable (sinon, le retirer puis le rajouter peut suffire).
+- **Essais limités** : 5 essais en tout. Après la 3e erreur, attente de 30 s ; après la 4e, 2 min ;
+  à la 5e, le PIN est bloqué, **tous les onglets ouverts se verrouillent**, et seuls le code de
+  secours ou la biométrie déverrouillent. Les compteurs sont gardés même si l'application
+  redémarre, et les attentes se mesurent aussi sur l'horloge interne de l'ordinateur : avancer ou
+  reculer l'heure ne les raccourcit pas et ne les allonge pas. De même, reculer l'heure ne prolonge
+  ni une session inactive, ni la reconfirmation d'une action sensible, ni une demande biométrique.
 - **Verrouillage automatique** après 5 minutes sans activité (réglable de 1 à 30 min), dès que tu
   quittes l'onglet (réglable : aussitôt, 1 min ou 5 min), au rechargement de la page et au
-  redémarrage de l'application. Bouton « Verrouiller » dans la barre de gauche.
+  redémarrage de l'application. Bouton « Verrouiller » dans la barre de gauche. Quand tu quittes
+  l'onglet, son contenu est masqué aussitôt (aperçu des onglets, partage d'écran), même si le
+  verrouillage n'intervient qu'après le délai choisi.
 - **Réglages → Verrouillage** : modifier le PIN, ajouter ou retirer un appareil biométrique,
   choisir la méthode proposée en premier, obtenir un nouveau code de secours, lire le **journal de
   sécurité** (déverrouillages, codes ratés, blocages, exports…). Après des essais ratés, l'application
@@ -100,8 +118,12 @@ demande un nouveau PIN à la prochaine ouverture, et tu peux restaurer une sauve
   deux fois dans `verrou.sqlite`, enveloppée par une clé dérivée du PIN et par une clé dérivée du
   code de secours (**argon2id**, 128 Mio, sel aléatoire) : le bon code l'ouvre, un mauvais échoue.
   Une modification du fichier est détectée, il n'est jamais lu de travers.
+- Avec la biométrie qui ouvre les données (ci-dessus), la même clé est aussi enveloppée, pour chaque
+  appareil compatible, par une clé dérivée (HKDF-SHA-256) du secret de 256 bits que seul cet appareil
+  sait calculer : cette enveloppe ne se devine pas et n'affaiblit pas le chiffrement.
 - Après le premier déverrouillage, les données vivent dans la mémoire de l'application, et chaque
-  changement est réécrit chiffré sur le disque aussitôt (fichier temporaire, puis remplacement).
+  changement est réécrit chiffré sur le disque aussitôt (fichier temporaire neuf, jamais à travers
+  un lien symbolique, puis remplacement).
 - La première ouverture après la mise à jour chiffre l'ancienne base (en clair) et la supprime (après
   une coupure au mauvais moment, la suppression est refaite au déverrouillage suivant) ; un
   **nouveau code de secours** est alors affiché une fois (l'ancien ne peut pas servir de clé).
@@ -326,6 +348,8 @@ src/patrimoine/
   web/aiguillage.py      un seul port pour http et https : chaque connexion est aiguillée selon son 1er octet
   web/static/            interface (HTML, CSS, JavaScript sans bibliothèque, graphiques SVG) ; verrou.js : écran de verrouillage
 requirements.lock        dépendances figées avec leurs empreintes (installation vérifiée)
+requirements-test.lock   outils de test (pytest), figés de la même façon
+tests/                   tests automatiques ; test_audit4.py rejoue les attaques de l'audit de décembre 2026
 ```
 
 ## Prochaines étapes

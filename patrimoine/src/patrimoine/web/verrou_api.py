@@ -8,9 +8,10 @@ from __future__ import annotations
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from pydantic import BaseModel, Field
+from pydantic import Field
 
 from patrimoine import db, verrou
+from patrimoine.web.schemas import Strict
 
 router = APIRouter(prefix="/api/verrou")
 
@@ -49,42 +50,44 @@ def unlocked(con, result: dict) -> dict:
     return result | {"status": verrou.status(con)}
 
 
-class PinIn(BaseModel):
+class PinIn(Strict):
     pin: str = Field(max_length=32)
 
 
-class SetupIn(BaseModel):
+class SetupIn(Strict):
     pin: str = Field(max_length=32)
     confirmation: str = Field(max_length=32)
 
 
-class RecoveryIn(BaseModel):
+class RecoveryIn(Strict):
     code: str = Field(max_length=64)
 
 
-class ChangeIn(BaseModel):
+class ChangeIn(Strict):
     current: str | None = Field(default=None, max_length=32)
     new: str = Field(max_length=32)
     confirmation: str = Field(max_length=32)
 
 
-class SettingsIn(BaseModel):
+class SettingsIn(Strict):
     idle_minutes: int | None = None
     background_seconds: int | None = None
     preferred: str | None = Field(default=None, max_length=20)
 
 
-class CredentialIn(BaseModel):
+class CredentialIn(Strict):
     credential: dict[str, Any]
     attachment: str = Field(default="", max_length=20)
+    prf: str | None = Field(default=None, max_length=64)      # secret PRF de l'appareil (base64url), s'il en donne un
 
 
-class ConfirmIn(BaseModel):
+class ConfirmIn(Strict):
     pin: str | None = Field(default=None, max_length=32)
     credential: dict[str, Any] | None = None
+    prf: str | None = Field(default=None, max_length=64)
 
 
-class LockIn(BaseModel):
+class LockIn(Strict):
     everywhere: bool = False
 
 
@@ -123,7 +126,7 @@ def lock_now(request: Request, body: LockIn | None = None, con=Depends(get_con))
 @router.get("/session")
 def lock_session(s: verrou.Session = Depends(session)) -> dict:
     """Vérification régulière par l'interface (ne compte pas comme une activité : voir guard.py)."""
-    return {"ok": True, "confirmed_for": max(0, int(s.confirmed_until - verrou.now()))}
+    return {"ok": True, "confirmed_for": max(0, int(s.confirmed_until - verrou.mono()))}
 
 
 @router.post("/actif")
@@ -136,7 +139,7 @@ def heartbeat(_s=Depends(session), con=Depends(get_con)) -> dict:
 def lock_confirm(body: ConfirmIn, request: Request, s=Depends(session), con=Depends(get_con)) -> dict:
     """Mode confirmé pour quelques minutes, par le PIN ou la biométrie."""
     if body.credential is not None:
-        verrou.confirm_passkey(con, s, body.credential, origin(request))
+        verrou.confirm_passkey(con, s, body.credential, origin(request), body.prf)
     else:
         verrou.confirm_pin(con, s, body.pin or "")
     return {"ok": True, "confirmed_for": verrou.CONFIRM_TTL}
@@ -178,7 +181,7 @@ def passkey_registration_options(request: Request, _s=Depends(confirmed), con=De
 
 @router.post("/biometrie/inscription")
 def passkey_register(body: CredentialIn, request: Request, _s=Depends(confirmed), con=Depends(get_con)) -> dict:
-    return verrou.register_passkey(con, body.credential, origin(request), body.attachment)
+    return verrou.register_passkey(con, body.credential, origin(request), body.attachment, body.prf)
 
 
 @router.delete("/biometrie/{passkey_id}")
@@ -195,4 +198,4 @@ def passkey_options(request: Request, con=Depends(get_con)) -> dict:
 
 @router.post("/biometrie/verifier")
 def passkey_unlock(body: CredentialIn, request: Request, con=Depends(get_con)) -> dict:
-    return unlocked(con, verrou.unlock_passkey(con, body.credential, origin(request)))
+    return unlocked(con, verrou.unlock_passkey(con, body.credential, origin(request), body.prf))

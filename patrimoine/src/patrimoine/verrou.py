@@ -9,10 +9,14 @@ disque avec une clé que seuls le PIN et le code de secours ouvrent.
   qui enveloppe la clé des données (AES-256-GCM) : le bon code ouvre l'enveloppe, un mauvais échoue. Il n'y a
   donc rien d'autre à comparer, et deviner le PIN à partir des fichiers coûte une dérivation argon2id par essai.
 - Après un redémarrage du serveur, le premier déverrouillage se fait avec le PIN ou le code de secours (comme
-  un téléphone) : la biométrie prouve l'identité mais ne transporte aucune clé.
-- Les essais sont comptés côté serveur (y compris après un redémarrage) : 5 essais libres, puis des
-  blocages de plus en plus longs, puis, au 10e échec, le PIN est désactivé jusqu'au code de secours
-  (ou à la biométrie).
+  un téléphone), sauf avec un appareil biométrique qui connaît l'extension WebAuthn « PRF » : après la
+  vérification de l'utilisateur, il calcule un secret de 256 bits propre à la clé d'accès, jamais stocké, dont
+  une clé est dérivée (HKDF) pour ouvrir une enveloppe de la clé des données réservée à cet appareil. La
+  signature est vérifiée d'abord ; une enveloppe déjà créée n'est jamais remplacée par ce qu'envoie le navigateur.
+- Les essais sont comptés côté serveur (y compris après un redémarrage) : 5 essais en tout. Attente de 30 s
+  après le 3e échec, de 2 min après le 4e ; au 5e, le PIN est désactivé jusqu'au code de secours (ou à la
+  biométrie) et tous les onglets ouverts sont refermés. Les attentes se mesurent aussi sur l'horloge monotone
+  du système : avancer l'heure ne les raccourcit pas, la reculer ne les allonge pas au-delà de l'attente prévue.
 - La biométrie passe par WebAuthn (clés d'accès) : l'empreinte ou le visage restent dans l'appareil
   (capteur du Chromebook, Windows Hello, Face ID du téléphone…). Patrimoine ne reçoit qu'une
   signature, vérifiée avec la clé publique enregistrée.
@@ -39,16 +43,18 @@ from argon2 import PasswordHasher
 from argon2.exceptions import InvalidHashError, VerificationError, VerifyMismatchError
 from argon2.low_level import Type, hash_secret_raw
 from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 from patrimoine import cadenas, coffre, config, db
 
 log = logging.getLogger("patrimoine.verrou")
 
 PIN_LENGTH = 6
-FREE_TRIES = 5                                    # échecs avant le premier blocage
-BLOCKS = {5: 30, 6: 60, 7: 300, 8: 900, 9: 3600}  # n-ième échec d'affilée -> attente (secondes)
-PIN_DISABLED_AFTER = 10                           # au 10e échec : code de secours ou biométrie
+FREE_TRIES = 2                                    # échecs sans attente
+BLOCKS = {3: 30, 4: 120}                          # n-ième échec d'affilée -> attente (secondes)
+PIN_DISABLED_AFTER = 5                            # au 5e échec : code de secours ou biométrie, onglets refermés
 RECOVERY_BLOCKS = {5: 60, 6: 300, 7: 900}         # puis 1 heure par échec
 IDLE_CHOICES = (1, 2, 5, 10, 15, 30)              # minutes sans activité avant verrouillage
 BACKGROUND_CHOICES = (0, 60, 300)                 # secondes en arrière-plan avant verrouillage
@@ -91,6 +97,11 @@ KDF_DEFAULT = {"t": 3, "m": 128 * 1024, "p": 4}
 KDF = dict(KDF_DEFAULT)
 KDF_LIMITS = {"t": (1, 10), "m": (8, 1024 * 1024), "p": (1, 8)}
 SLOT_AAD = b"patrimoine-cle-des-donnees-1"
+# Biométrie qui ouvre aussi les données (extension WebAuthn « PRF ») : l'authentificateur de l'appareil calcule,
+# après la vérification de l'empreinte ou du visage, un secret de 32 octets propre à la clé d'accès et au « sel »
+# demandé. Ce secret n'est jamais stocké ; la clé des données est enveloppée par une clé qui en est dérivée.
+PRF_INFO = b"patrimoine-prf-1:"
+PRF_SALT_INFO = b"patrimoine-prf-sel-1:"
 PIN_FIRST = ("Patrimoine vient de démarrer : déverrouille une première fois avec ton code PIN (il ouvre tes "
              "données chiffrées). Ensuite, la biométrie suffit.")
 VAULT_UNREADABLE = ("Le code est bon, mais le fichier chiffré des données (patrimoine.coffre) est illisible : abîmé "
@@ -100,6 +111,32 @@ VAULT_UNREADABLE = ("Le code est bon, mais le fichier chiffré des données (pat
 
 def now() -> float:
     return time.time()
+
+
+def mono() -> float:
+    """Horloge monotone du système : ni le changement d'heure ni le réglage du fuseau ne la font sauter."""
+    return time.monotonic()
+
+
+# fin des attentes en cours sur l'horloge monotone (mémoire du processus) : l'heure murale gardée dans la base sert
+# après un redémarrage, bornée à l'attente prévue
+_waits: dict[str, float] = {}
+
+
+def forget_waits() -> None:
+    _waits.clear()
+
+
+def _remaining(key: str, until: float, planned: int) -> int:
+    """Attente restante : la plus longue de l'échéance monotone (avancer l'horloge ne la raccourcit pas) et de
+    l'échéance murale enregistrée, celle-ci bornée à l'attente prévue (reculer l'horloge n'impose pas des mois)."""
+    wall = min(max(0.0, until - now()), float(planned)) if until else 0.0
+    left = max(0.0, _waits.get(key, 0.0) - mono())
+    return int(round(max(wall, left)))
+
+
+def _recovery_wait_for(failures: int) -> int:
+    return RECOVERY_BLOCKS.get(failures, 3600 if failures > max(RECOVERY_BLOCKS) else 0)
 
 
 class LockError(Exception):
@@ -122,6 +159,9 @@ COMMON = {
     "123450", "012346", "741258", "852369", "258456", "456852", "753159", "202122", "123124", "123412",
     "123451", "124578", "125478", "134679", "147896", "963214", "321456", "987456", "741236", "236987",
     "159632", "357896", "951236", "102938", "019283", "564738", "918273", "123698", "987123", "369852",
+    # parmi les 150 codes à 6 chiffres les plus fréquents des listes publiques de mots de passe divulgués (SecLists)
+    "123455", "128500", "132435", "141627", "162534", "192837", "235689", "315475", "362436", "415263",
+    "420247", "784512", "787898", "794613", "906090",
 }
 
 
@@ -140,6 +180,17 @@ def looks_like_date(pin: str) -> bool:
     return (1930 <= year_first <= 2039 and 1 <= c <= 12) or (1 <= a <= 12 and 1930 <= year_last <= 2039)
 
 
+# lignes droites de 3 touches sur un pavé numérique (1 2 3 / 4 5 6 / 7 8 9, 0 sous le 8), dans les deux sens
+_PAD_LINES = {"123", "456", "789", "147", "258", "369", "580", "159", "357"}
+_PAD_LINES |= {line[::-1] for line in _PAD_LINES}
+
+
+def _easy_half(half: str) -> bool:
+    """Trois chiffres faciles à taper ou à deviner : ligne du pavé, ou petite suite de pas 1 ou 2 (135, 864…)."""
+    d = [int(ch) for ch in half]
+    return half in _PAD_LINES or (d[1] - d[0] == d[2] - d[1] and abs(d[1] - d[0]) in (1, 2))
+
+
 def pin_problem(pin: str) -> str | None:
     """Pourquoi ce code est refusé (None s'il convient). Mêmes règles dans static/verrou.js."""
     if not isinstance(pin, str) or not re.fullmatch(r"\d{6}", pin):
@@ -156,6 +207,8 @@ def pin_problem(pin: str) -> str | None:
         return "Le code se répète (comme 123123 ou 112233) : trop facile à deviner."
     if pin in COMMON:
         return "Ce code fait partie des plus utilisés : choisis-en un autre."
+    if _easy_half(pin[:3]) and _easy_half(pin[3:]):
+        return "C'est un motif (deux lignes du pavé ou deux petites suites, comme 852456 ou 135246) : trop facile."
     if looks_like_date(pin):
         return "Ce code ressemble à une date (anniversaire, année…) : choisis-en un autre."
     return None
@@ -198,6 +251,40 @@ def _slot_outdated(slot: str) -> bool:
         return False
 
 
+def prf_output(value) -> bytes | None:
+    """Secret PRF envoyé par le navigateur (base64url de 32 octets) ; None s'il est absent ou mal formé."""
+    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_-]{43}", value):
+        return None
+    return base64.urlsafe_b64decode(value + "=")
+
+
+def _prf_key(output: bytes, credential_id: str) -> bytes:
+    """Clé d'enveloppe tirée du secret PRF (déjà 256 bits d'entropie : une dérivation rapide suffit)."""
+    return HKDF(algorithm=hashes.SHA256(), length=32, salt=None,
+                info=PRF_INFO + credential_id.encode()).derive(output)
+
+
+def make_prf_slot(data_key: bytes, output: bytes, credential_id: str) -> str:
+    nonce = secrets.token_bytes(12)
+    sealed = AESGCM(_prf_key(output, credential_id)).encrypt(nonce, bytes(data_key), SLOT_AAD + b":prf")
+    return json.dumps({"v": 1, "kdf": "hkdf-sha256", "nonce": base64.b64encode(nonce).decode(),
+                       "cle": base64.b64encode(sealed).decode()})
+
+
+def open_prf_slot(slot: str | None, output: bytes | None, credential_id: str) -> bytes | None:
+    """Clé des données si `output` est le secret PRF de cette clé d'accès (vérifié par le chiffrement authentifié)."""
+    if not slot or output is None:
+        return None
+    try:
+        d = json.loads(slot)
+        if d.get("v") != 1:
+            return None
+        nonce, sealed = (base64.b64decode(d[k], validate=True) for k in ("nonce", "cle"))
+        return AESGCM(_prf_key(output, credential_id)).decrypt(nonce, sealed, SLOT_AAD + b":prf")
+    except (InvalidTag, ValueError, KeyError, TypeError, AttributeError):
+        return None
+
+
 # --------------------------------------------------------------------------- stockage
 def _row(con: sqlite3.Connection) -> sqlite3.Row:
     """Ligne unique du verrou. Lecture seule d'ordinaire : aucune transaction d'écriture ne reste ouverte
@@ -213,7 +300,7 @@ def _row(con: sqlite3.Connection) -> sqlite3.Row:
 def _update(con: sqlite3.Connection, **values) -> None:
     values["updated_at"] = datetime.now().isoformat(timespec="seconds")
     sets = ", ".join(f"{k} = ?" for k in values)          # noms de colonnes : uniquement ceux de ce module
-    con.execute(f"UPDATE auth_lock SET {sets} WHERE id = 1", list(values.values()))
+    con.execute(f"UPDATE auth_lock SET {sets} WHERE id = 1", list(values.values()))  # nosec B608
     con.commit()
     invalidate_policy()
 
@@ -224,7 +311,7 @@ EVENTS = {
     "pin_ok": "Déverrouillé avec le code PIN",
     "pin_echec": "Code PIN incorrect",
     "pin_bloque": "Code PIN bloqué temporairement après plusieurs erreurs",
-    "pin_desactive": "Code PIN bloqué après 10 erreurs",
+    "pin_desactive": "Code PIN bloqué après 5 erreurs, onglets verrouillés",
     "secours_ok": "Déverrouillé avec le code de secours",
     "secours_echec": "Code de secours incorrect",
     "bio_ok": "Déverrouillé avec la biométrie",
@@ -233,6 +320,7 @@ EVENTS = {
     "secours_nouveau": "Nouveau code de secours créé",
     "bio_ajout": "Appareil biométrique ajouté",
     "bio_retrait": "Appareil biométrique retiré",
+    "bio_prf": "La biométrie ouvre aussi les données après un redémarrage",
     "reglages": "Réglages du verrouillage modifiés",
     "confirmation": "Action sensible confirmée",
     "verrouillage_partout": "Verrouillé sur tous les onglets",
@@ -274,9 +362,10 @@ def journal(con: sqlite3.Connection, limit: int = 50) -> list[dict]:
 
 def failures_since_last_success(con: sqlite3.Connection) -> int:
     marks = ",".join("?" * len(SUCCESS))
-    last = con.execute(f"SELECT MAX(id) FROM auth_events WHERE event IN ({marks})", SUCCESS).fetchone()[0] or 0
+    last = con.execute(f"SELECT MAX(id) FROM auth_events WHERE event IN ({marks})",  # nosec B608
+                       SUCCESS).fetchone()[0] or 0
     marks = ",".join("?" * len(FAILURES))
-    return con.execute(f"SELECT COUNT(*) FROM auth_events WHERE id > ? AND event IN ({marks})",
+    return con.execute(f"SELECT COUNT(*) FROM auth_events WHERE id > ? AND event IN ({marks})",  # nosec B608
                        (last, *FAILURES)).fetchone()[0]
 
 
@@ -321,9 +410,9 @@ def new_recovery_code() -> tuple[str, str]:
 # --------------------------------------------------------------------------- état et réglages
 def _pin_state(row: sqlite3.Row, t: float) -> dict:
     failures = row["pin_failures"]
-    wait = max(0, int(round(row["pin_blocked_until"] - t)))
+    wait = _remaining("pin", row["pin_blocked_until"], BLOCKS.get(failures, 0))
     disabled = failures >= PIN_DISABLED_AFTER or (_set_up(row) and not _pin_usable(row))
-    return {"failures": failures, "wait": wait, "disabled": disabled,
+    return {"failures": failures, "wait": wait, "disabled": disabled, "limit": PIN_DISABLED_AFTER,
             "tries_before_block": max(0, FREE_TRIES - failures),
             "tries_before_disable": max(0, PIN_DISABLED_AFTER - failures)}
 
@@ -331,13 +420,15 @@ def _pin_state(row: sqlite3.Row, t: float) -> dict:
 def status(con: sqlite3.Connection) -> dict:
     """État public du verrou : ce que l'écran de verrouillage doit afficher (aucune donnée personnelle)."""
     row = _row(con)
-    count = con.execute("SELECT COUNT(*) FROM auth_passkeys").fetchone()[0]
+    count, opening = con.execute("SELECT COUNT(*), COUNT(prf_slot) FROM auth_passkeys").fetchone()
     return {"configured": _set_up(row), "pin": _pin_state(row, now()), "passkeys": count,
+            "passkeys_open_data": opening,          # appareils dont la biométrie ouvre aussi les données chiffrées
             "preferred": row["preferred"] if count else "pin", "idle_minutes": row["idle_minutes"],
             "background_seconds": row["background_seconds"],
             # code de secours qui vient de servir : plus disponible (un nouveau vient avec le nouveau PIN)
             "has_recovery": bool(row["recovery_slot"] or row["recovery_hash"]) and not _recovery_in_progress(),
-            "recovery_wait": max(0, int(round(row["recovery_blocked_until"] - now()))),
+            "recovery_wait": _remaining("recovery", row["recovery_blocked_until"],
+                                        _recovery_wait_for(row["recovery_failures"])),
             "vault_open": coffre.is_open(),
             "https": cadenas.context() is not None}       # cadenas : la page passe en https si le navigateur le reconnaît
 
@@ -404,7 +495,7 @@ class _OneAttemptAtATime:
         self._thread.acquire()
         try:
             coffre._prepare_dir()
-            fd = os.open(config.data_dir() / ".essais.verrou", os.O_RDWR | os.O_CREAT, 0o600)
+            fd = os.open(config.data_dir() / ".essais.verrou", os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX)
             except BaseException:
@@ -441,11 +532,11 @@ def invalidate_policy() -> None:
 
 def policy() -> Policy:
     global _policy
-    if _policy is None or now() - _policy.read_at > POLICY_TTL:
+    if _policy is None or mono() - _policy.read_at > POLICY_TTL:
         con = db.connect_auth()
         try:
             row = _row(con)
-            _policy = Policy(row["epoch"], row["idle_minutes"], _set_up(row), now())
+            _policy = Policy(row["epoch"], row["idle_minutes"], _set_up(row), mono())
         finally:
             con.close()
     return _policy
@@ -453,7 +544,7 @@ def policy() -> Policy:
 
 def open_session(con: sqlite3.Connection, method: str, must_change: bool = False) -> str:
     token = secrets.token_urlsafe(32)
-    t = now()
+    t = mono()                     # sessions en mémoire : horloge monotone (changer l'heure ne les prolonge pas)
     epoch = _row(con)["epoch"]
     # déverrouiller vaut confirmation pendant quelques minutes (sauf code de secours : nouveau PIN d'abord)
     confirmed = 0 if must_change else t + (SETUP_CONFIRM_TTL if method == "creation" else CONFIRM_TTL)
@@ -466,14 +557,14 @@ def open_session(con: sqlite3.Connection, method: str, must_change: bool = False
 
 def require_confirmed(session: Session) -> None:
     """Actions sensibles (export, restauration, effacement, banque, biométrie, verrou affaibli) : PIN récent."""
-    if session.must_change or session.confirmed_until < now():
+    if session.must_change or session.confirmed_until < mono():
         raise LockError(403, "Confirme avec ton code PIN pour continuer.", confirm=True)
 
 
 def confirm_pin(con: sqlite3.Connection, session: Session, pin: str) -> None:
     with _attempts:
         _check_pin(con, pin)
-        session.confirmed_until = now() + CONFIRM_TTL
+        session.confirmed_until = mono() + CONFIRM_TTL
         log_event(con, "confirmation", "code PIN")
 
 
@@ -483,7 +574,7 @@ def session_for(token: str | None, touch: bool = True) -> Session | None:
         return None
     pol = policy()
     key = _key(token)
-    t = now()
+    t = mono()
     with _lock:
         s = _sessions.get(key)
         if s is None:
@@ -521,7 +612,7 @@ def _recovery_in_progress() -> bool:
     sur le disque (sans lui, un redémarrage avant le nouveau PIN rendrait les données illisibles), mais il ne doit
     pas servir une deuxième fois : à quelqu'un qui l'aurait vu taper, par exemple."""
     pol = policy()
-    t = now()
+    t = mono()
     with _lock:
         return any(s.must_change and s.method == "secours" and s.epoch == pol.epoch
                    and t - s.created <= SESSION_MAX_AGE and t - s.last_seen <= pol.idle_minutes * 60 + IDLE_GRACE
@@ -641,6 +732,7 @@ def setup(con: sqlite3.Connection, pin: str, confirmation: str) -> dict:
                 recovery_blocked_until=0, epoch=row["epoch"] + 1,
                 webauthn_user_id=row["webauthn_user_id"] or secrets.token_urlsafe(16),
                 created_at=datetime.now().isoformat(timespec="seconds"))
+        forget_waits()
         try:
             coffre.create(key, coffre.legacy_path())
         except BaseException as exc:
@@ -659,12 +751,16 @@ def _register_failure(con: sqlite3.Connection, row: sqlite3.Row, t: float) -> Lo
     log_event(con, "pin_echec", f"{failures} d'affilée")
     if failures >= PIN_DISABLED_AFTER:
         _update(con, pin_failures=failures, pin_blocked_until=0)
+        _waits.pop("pin", None)
+        close_all_sessions()                  # reconnexion complète : tous les onglets ouverts se referment
         log_event(con, "pin_desactive")
-        return LockError(423, f"Code incorrect. Après {PIN_DISABLED_AFTER} essais, le code PIN est bloqué : "
-                              "déverrouille avec ton code de secours ou la biométrie.", disabled=True)
+        return LockError(423, f"Code incorrect. Après {PIN_DISABLED_AFTER} essais, le code PIN est bloqué et tous les "
+                              "onglets ont été verrouillés : déverrouille avec ton code de secours ou la biométrie.",
+                         disabled=True, blocked=True, wrong=True)
     wait = BLOCKS.get(failures, 0)
     _update(con, pin_failures=failures, pin_blocked_until=t + wait if wait else 0)
     if wait:
+        _waits["pin"] = mono() + wait
         log_event(con, "pin_bloque", _duration(wait))
         left = PIN_DISABLED_AFTER - failures
         return LockError(429, f"Code incorrect, trop d'essais d'affilée : attends {_duration(wait)} avant de réessayer. "
@@ -690,13 +786,13 @@ def _check_pin(con: sqlite3.Connection, pin: str) -> bytes | None:
     if not _pin_usable(row):
         if row["recovery_slot"]:
             raise LockError(423, "Ton nouveau code PIN n'a pas encore été choisi : déverrouille avec ton code de "
-                                 "secours.", disabled=True)
+                                 "secours.", disabled=True, blocked=False)
         raise LockError(409, "Aucun code PIN n'est encore défini.")
     t = now()
     state = _pin_state(row, t)
     if state["disabled"]:
         raise LockError(423, "Le code PIN est bloqué après trop d'essais : déverrouille avec ton code de secours "
-                             "ou la biométrie.", disabled=True)
+                             "ou la biométrie.", disabled=True, blocked=True)
     if state["wait"]:
         raise LockError(429, f"Trop d'essais : réessaie dans {_duration(state['wait'])}.", wait=state["wait"])
     key = None
@@ -710,6 +806,7 @@ def _check_pin(con: sqlite3.Connection, pin: str) -> bytes | None:
         raise _register_failure(con, row, t)
     if row["pin_failures"] or row["pin_blocked_until"]:
         _update(con, pin_failures=0, pin_blocked_until=0)
+    _waits.pop("pin", None)
     if key is not None and _slot_outdated(row["pin_slot"]):
         _update(con, pin_slot=make_slot(key, pin))              # réglage de dérivation renforcé depuis
     return key
@@ -738,7 +835,7 @@ def unlock_recovery(con: sqlite3.Connection, code: str) -> dict:
             raise LockError(409, "Ce code de secours vient déjà de servir : choisis ton nouveau code PIN dans la "
                                  "fenêtre où tu l'as tapé (un nouveau code de secours te sera donné).")
         t = now()
-        wait = max(0, int(round(row["recovery_blocked_until"] - t)))
+        wait = _remaining("recovery", row["recovery_blocked_until"], _recovery_wait_for(row["recovery_failures"]))
         if wait:
             raise LockError(429, f"Trop d'essais : réessaie dans {_duration(wait)}.", wait=wait)
         raw = normalize_recovery(code)
@@ -752,14 +849,16 @@ def unlock_recovery(con: sqlite3.Connection, code: str) -> dict:
         if not ok:
             failures = row["recovery_failures"] + 1
             log_event(con, "secours_echec")
-            wait = RECOVERY_BLOCKS.get(failures, 3600 if failures > max(RECOVERY_BLOCKS) else 0)
+            wait = _recovery_wait_for(failures)
             _update(con, recovery_failures=failures, recovery_blocked_until=t + wait if wait else 0)
             if wait:
+                _waits["recovery"] = mono() + wait
                 raise LockError(429, f"Code de secours incorrect. Réessaie dans {_duration(wait)}.", wait=wait)
             raise LockError(401, "Code de secours incorrect.")
         # le code de secours prouve l'identité : nouveau PIN obligatoire, qui viendra avec un nouveau code de secours ;
         # d'ici là il ne resservira pas (voir _recovery_in_progress)
         _update(con, recovery_failures=0, recovery_blocked_until=0, pin_failures=0, pin_blocked_until=0)
+        forget_waits()
         if key is None:
             _encrypt_legacy(con, recovery=raw)
         else:
@@ -791,7 +890,7 @@ def change_pin(con: sqlite3.Connection, session: Session, token: str, current: s
                        "recovery_blocked_until": 0}
         _update(con, **values)
         session.must_change = False
-        session.confirmed_until = now() + CONFIRM_TTL
+        session.confirmed_until = mono() + CONFIRM_TTL
         close_other_sessions(token)
         log_event(con, "pin_change")
         if recovery:
@@ -806,6 +905,7 @@ def regenerate_recovery(con: sqlite3.Connection, pin: str) -> str:
         shown, raw = new_recovery_code()
         _update(con, recovery_slot=make_slot(key, raw), recovery_hash=None, recovery_failures=0,
                 recovery_blocked_until=0)
+        _waits.pop("recovery", None)
         log_event(con, "secours_nouveau")
         return shown
 
@@ -821,6 +921,7 @@ def reset(con: sqlite3.Connection) -> None:
         _update(con, pin_hash=None, recovery_hash=None, pin_slot=None, recovery_slot=None, pin_failures=0,
                 pin_blocked_until=0, recovery_failures=0, recovery_blocked_until=0, preferred="pin",
                 epoch=row["epoch"] + 1)
+        forget_waits()
         close_all_sessions()
         log_event(con, "reinitialisation")
 
@@ -831,7 +932,7 @@ _challenges: dict[str, float] = {}      # défi (base64url) -> date limite ; un 
 
 def _remember_challenge(challenge: bytes, purpose: str) -> None:
     from webauthn.helpers import bytes_to_base64url
-    t = now()
+    t = mono()
     with _lock:
         for key in [k for k, exp in _challenges.items() if exp < t]:
             del _challenges[key]
@@ -850,7 +951,7 @@ def _take_challenge(credential: dict, purpose: str) -> bytes:
         raise LockError(400, "Réponse biométrique illisible.") from exc
     with _lock:
         expires = _challenges.pop(f"{purpose}:{bytes_to_base64url(challenge)}", None)
-    if not expires or expires < now():
+    if not expires or expires < mono():
         raise LockError(400, "Demande biométrique expirée ou déjà utilisée : réessaie.")
     return challenge
 
@@ -869,8 +970,29 @@ def check_host(host: str) -> None:
 
 
 def list_passkeys(con: sqlite3.Connection) -> list[dict]:
-    return [{"id": r["id"], "name": r["name"], "created_at": r["created_at"], "last_used_at": r["last_used_at"]}
-            for r in con.execute("SELECT id, name, created_at, last_used_at FROM auth_passkeys ORDER BY id")]
+    return [{"id": r["id"], "name": r["name"], "created_at": r["created_at"], "last_used_at": r["last_used_at"],
+             "opens_data": bool(r["prf_slot"])}
+            for r in con.execute("SELECT id, name, created_at, last_used_at, prf_slot FROM auth_passkeys ORDER BY id")]
+
+
+def _prf_salt(con: sqlite3.Connection) -> str:
+    """« Sel » PRF demandé à l'authentificateur (non secret) : propre à cette installation de Patrimoine."""
+    user_id = _row(con)["webauthn_user_id"] or ""
+    return base64.urlsafe_b64encode(hashlib.sha256(PRF_SALT_INFO + user_id.encode()).digest()).rstrip(b"=").decode()
+
+
+def _keep_prf(con: sqlite3.Connection, row: sqlite3.Row, output: bytes | None) -> None:
+    """Données ouvertes et biométrie vérifiée avec un secret PRF : la première fois, la clé des données reçoit une
+    enveloppe que cette clé d'accès seule sait ouvrir (biométrie suffisante dès le redémarrage). Une enveloppe
+    existante n'est jamais remplacée par ce que le navigateur envoie : pour en changer, retirer puis rajouter
+    l'appareil."""
+    if output is None or row["prf_slot"] or not coffre.is_open():
+        return
+    con.execute("UPDATE auth_passkeys SET prf_slot = ?, prf_salt = ? WHERE id = ?",
+                (make_prf_slot(coffre.key(), output, row["credential_id"]), row["prf_salt"] or _prf_salt(con),
+                 row["id"]))
+    con.commit()
+    log_event(con, "bio_prf")
 
 
 def registration_options(con: sqlite3.Connection) -> dict:
@@ -899,10 +1021,13 @@ def registration_options(con: sqlite3.Connection) -> dict:
         authenticator_selection=AuthenticatorSelectionCriteria(
             resident_key=ResidentKeyRequirement.PREFERRED, user_verification=UserVerificationRequirement.REQUIRED))
     _remember_challenge(options.challenge, "inscription")
-    return json.loads(options_to_json(options))
+    data = json.loads(options_to_json(options))
+    data["extensions"] = {"prf": {"eval": {"first": _prf_salt(con)}}}
+    return data
 
 
-def register_passkey(con: sqlite3.Connection, credential: dict, origin: str, attachment: str = "") -> dict:
+def register_passkey(con: sqlite3.Connection, credential: dict, origin: str, attachment: str = "",
+                     prf: str | None = None) -> dict:
     from webauthn import verify_registration_response
     from webauthn.helpers import bytes_to_base64url
     from webauthn.helpers.exceptions import WebAuthnException
@@ -921,16 +1046,19 @@ def register_passkey(con: sqlite3.Connection, credential: dict, origin: str, att
         "Téléphone ou clé de sécurité" if attachment == "cross-platform" else "Clé d'accès")
     name = f"{label} · ajoutée le {date.today().strftime('%d/%m/%Y')}"
     try:
-        cur = con.execute("INSERT INTO auth_passkeys(credential_id, public_key, sign_count, transports, name, created_at) "
-                          "VALUES (?, ?, ?, ?, ?, ?)",
+        cur = con.execute("INSERT INTO auth_passkeys(credential_id, public_key, sign_count, transports, name, created_at, "
+                          "prf_salt) VALUES (?, ?, ?, ?, ?, ?, ?)",
                           (bytes_to_base64url(verified.credential_id), verified.credential_public_key,
                            verified.sign_count, json.dumps(transports), name,
-                           datetime.now().isoformat(timespec="seconds")))
+                           datetime.now().isoformat(timespec="seconds"), _prf_salt(con)))
     except sqlite3.IntegrityError as exc:
         raise LockError(409, "Cette clé d'accès est déjà enregistrée.") from exc
     con.commit()
     log_event(con, "bio_ajout", label)
-    return {"id": cur.lastrowid, "name": name}
+    row = con.execute("SELECT * FROM auth_passkeys WHERE id = ?", (cur.lastrowid,)).fetchone()
+    _keep_prf(con, row, prf_output(prf))     # secret PRF calculé dès l'inscription (selon l'appareil)
+    return {"id": cur.lastrowid, "name": name, "opens_data": bool(
+        con.execute("SELECT prf_slot FROM auth_passkeys WHERE id = ?", (cur.lastrowid,)).fetchone()[0])}
 
 
 def delete_passkey(con: sqlite3.Connection, passkey_id: int) -> None:
@@ -949,8 +1077,20 @@ def authentication_options(con: sqlite3.Connection) -> dict:
                                           UserVerificationRequirement)
     if not configured(con):
         raise LockError(409, "Aucun code PIN n'est encore défini.")
+    rows = con.execute("SELECT id, credential_id, transports, prf_salt, prf_slot FROM auth_passkeys").fetchall()
+    if not rows:
+        raise LockError(404, "Aucune biométrie n'est enregistrée : utilise ton code PIN.")
+    if not coffre.is_open():
+        # données fermées (après un redémarrage) : seules les clés d'accès qui savent les ouvrir sont proposées
+        rows = [p for p in rows if p["prf_slot"]]
+        if not rows:
+            raise LockError(409, PIN_FIRST, pin_first=True)
+    salt = _prf_salt(con)
+    if any(not p["prf_salt"] for p in rows):          # appareils inscrits avant la biométrie « PRF »
+        con.execute("UPDATE auth_passkeys SET prf_salt = ? WHERE prf_salt IS NULL", (salt,))
+        con.commit()
     allow = []
-    for p in con.execute("SELECT credential_id, transports FROM auth_passkeys"):
+    for p in rows:
         transports = []
         for t in json.loads(p["transports"] or "[]"):
             try:
@@ -959,17 +1099,16 @@ def authentication_options(con: sqlite3.Connection) -> dict:
                 pass
         allow.append(PublicKeyCredentialDescriptor(id=base64url_to_bytes(p["credential_id"]),
                                                    transports=transports or None))
-    if not allow:
-        raise LockError(404, "Aucune biométrie n'est enregistrée : utilise ton code PIN.")
-    if not coffre.is_open():        # la biométrie prouve l'identité mais n'ouvre pas les données chiffrées
-        raise LockError(409, PIN_FIRST, pin_first=True)
     options = generate_authentication_options(rp_id=RP_ID, allow_credentials=allow, timeout=120000,
                                               user_verification=UserVerificationRequirement.REQUIRED)
     _remember_challenge(options.challenge, "deverrouillage")
-    return json.loads(options_to_json(options))
+    data = json.loads(options_to_json(options))
+    data["extensions"] = {"prf": {"evalByCredential": {p["credential_id"]: {"first": p["prf_salt"] or salt}
+                                                       for p in rows}}}
+    return data
 
 
-def _verify_assertion(con: sqlite3.Connection, credential: dict, origin: str) -> None:
+def _verify_assertion(con: sqlite3.Connection, credential: dict, origin: str) -> sqlite3.Row:
     """Vérifie une réponse biométrique (défi émis ici, origine, signature, vérification de l'utilisateur)."""
     from webauthn import verify_authentication_response
     from webauthn.helpers import base64url_to_bytes, bytes_to_base64url
@@ -996,21 +1135,36 @@ def _verify_assertion(con: sqlite3.Connection, credential: dict, origin: str) ->
     con.execute("UPDATE auth_passkeys SET sign_count = ?, last_used_at = ? WHERE id = ?",
                 (verified.new_sign_count, datetime.now().isoformat(timespec="seconds"), row["id"]))
     con.commit()
+    return row
 
 
-def unlock_passkey(con: sqlite3.Connection, credential: dict, origin: str) -> dict:
+def unlock_passkey(con: sqlite3.Connection, credential: dict, origin: str, prf: str | None = None) -> dict:
+    """Biométrie vérifiée (défi, origine, signature, vérification de l'utilisateur). Données fermées (après un
+    redémarrage) : elles s'ouvrent avec l'enveloppe PRF de cette clé d'accès, sinon le PIN reste nécessaire."""
     with _attempts:
-        if not coffre.is_open():
+        if not coffre.is_open() and not con.execute("SELECT 1 FROM auth_passkeys WHERE prf_slot IS NOT NULL").fetchone():
             raise LockError(409, PIN_FIRST, pin_first=True)
-        _verify_assertion(con, credential, origin)
+        row = _verify_assertion(con, credential, origin)
+        output = prf_output(prf)
+        if coffre.is_open():
+            _keep_prf(con, row, output)
+        else:
+            key = open_prf_slot(row["prf_slot"], output, row["credential_id"])
+            if key is None:
+                log_event(con, "bio_echec", "données non ouvertes (secret de l'appareil absent ou différent)")
+                raise LockError(409, PIN_FIRST, pin_first=True)
+            _open_vault(con, key)
         # la biométrie prouve l'identité : le PIN redevient utilisable s'il était bloqué
         if _row(con)["pin_failures"]:
             _update(con, pin_failures=0, pin_blocked_until=0)
+        _waits.pop("pin", None)
         return _opened(con, "bio_ok", "biometrie")
 
 
-def confirm_passkey(con: sqlite3.Connection, session: Session, credential: dict, origin: str) -> None:
+def confirm_passkey(con: sqlite3.Connection, session: Session, credential: dict, origin: str,
+                    prf: str | None = None) -> None:
     with _attempts:
-        _verify_assertion(con, credential, origin)
-        session.confirmed_until = now() + CONFIRM_TTL
+        row = _verify_assertion(con, credential, origin)
+        _keep_prf(con, row, prf_output(prf))
+        session.confirmed_until = mono() + CONFIRM_TTL
         log_event(con, "confirmation", "biométrie")

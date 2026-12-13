@@ -66,7 +66,11 @@ const Verrou = (() => {
     + "271828 142857 100200 200300 520131 520521 201314 131420 123654 654123 123987 121314 212223 135790 246810 142536 "
     + "123465 123457 123458 123459 123450 012346 741258 852369 258456 456852 753159 202122 123124 123412 123451 124578 "
     + "125478 134679 147896 963214 321456 987456 741236 236987 159632 357896 951236 102938 019283 564738 918273 123698 "
-    + "987123 369852").split(" "));
+    + "987123 369852 123455 128500 132435 141627 162534 192837 235689 315475 362436 415263 420247 784512 787898 794613 "
+    + "906090").split(" "));
+  // lignes droites de 3 touches du pavé (0 sous le 8), dans les deux sens ; petites suites de pas 1 ou 2
+  const PAD_LINES = new Set(["123", "456", "789", "147", "258", "369", "580", "159", "357"].flatMap((l) => [l, [...l].reverse().join("")]));
+  const easyHalf = (h) => { const d = [...h].map(Number); return PAD_LINES.has(h) || (d[1] - d[0] === d[2] - d[1] && [1, 2].includes(Math.abs(d[1] - d[0]))); };
   const validDay = (d, m) => m >= 1 && m <= 12 && d >= 1 && d <= (m === 2 ? 29 : [4, 6, 9, 11].includes(m) ? 30 : 31);
   function looksLikeDate(pin) {
     const a = +pin.slice(0, 2), b = +pin.slice(2, 4), c = +pin.slice(4);
@@ -83,6 +87,7 @@ const Verrou = (() => {
     if (pin === [...pin].reverse().join("")) return "C'est un code miroir (comme 123321) : trop facile à deviner.";
     if (pin.slice(0, 3) === pin.slice(3) || (pin[0] === pin[1] && pin[2] === pin[3] && pin[4] === pin[5])) return "Le code se répète (comme 123123 ou 112233) : trop facile à deviner.";
     if (COMMON.has(pin)) return "Ce code fait partie des plus utilisés : choisis-en un autre.";
+    if (easyHalf(pin.slice(0, 3)) && easyHalf(pin.slice(3))) return "C'est un motif (deux lignes du pavé ou deux petites suites, comme 852456 ou 135246) : trop facile.";
     if (looksLikeDate(pin)) return "Ce code ressemble à une date (anniversaire, année…) : choisis-en un autre.";
     return null;
   }
@@ -233,13 +238,33 @@ const Verrou = (() => {
       return Uint8Array.from(s, (c) => c.charCodeAt(0)).buffer;
     },
   };
+  // extension « PRF » : l'appareil calcule, après l'empreinte ou le visage, un secret propre à la clé d'accès ; le
+  // serveur s'en sert pour ouvrir les données chiffrées (biométrie suffisante dès le redémarrage). Sans cette
+  // extension (appareil ou navigateur qui ne la connaît pas), rien ne change : le PIN ouvre les données au démarrage.
+  const prfIn = (v) => (v && typeof v.first === "string" ? { first: b64u.dec(v.first) } : v);
+  const withPrf = (ext) => {
+    if (!ext || !ext.prf) return ext;
+    const prf = {};
+    if (ext.prf.eval) prf.eval = prfIn(ext.prf.eval);
+    if (ext.prf.evalByCredential) prf.evalByCredential = Object.fromEntries(Object.entries(ext.prf.evalByCredential).map(([id, v]) => [id, prfIn(v)]));
+    return { ...ext, prf };
+  };
   const toCreate = (o) => ({ ...o, challenge: b64u.dec(o.challenge), user: { ...o.user, id: b64u.dec(o.user.id) },
-    excludeCredentials: (o.excludeCredentials || []).map((c) => ({ ...c, id: b64u.dec(c.id) })) });
-  const toGet = (o) => ({ ...o, challenge: b64u.dec(o.challenge), allowCredentials: (o.allowCredentials || []).map((c) => ({ ...c, id: b64u.dec(c.id) })) });
+    excludeCredentials: (o.excludeCredentials || []).map((c) => ({ ...c, id: b64u.dec(c.id) })), extensions: withPrf(o.extensions) });
+  const toGet = (o) => ({ ...o, challenge: b64u.dec(o.challenge), allowCredentials: (o.allowCredentials || []).map((c) => ({ ...c, id: b64u.dec(c.id) })),
+    extensions: withPrf(o.extensions) });
+  function prfOutput(c) {
+    try {
+      const first = c.getClientExtensionResults().prf?.results?.first;
+      return first && first.byteLength === 32 ? b64u.enc(first) : null;
+    } catch { return null; }
+  }
   function credentialJSON(c) {
     const r = c.response;
+    // le secret PRF part dans son propre champ (prf), jamais dans le reste de la réponse
+    const { prf, ...extensions } = c.getClientExtensionResults ? c.getClientExtensionResults() : {};
     const out = { id: c.id, rawId: b64u.enc(c.rawId), type: c.type, authenticatorAttachment: c.authenticatorAttachment || null,
-      clientExtensionResults: c.getClientExtensionResults ? c.getClientExtensionResults() : {}, response: { clientDataJSON: b64u.enc(r.clientDataJSON) } };
+      clientExtensionResults: extensions, response: { clientDataJSON: b64u.enc(r.clientDataJSON) } };
     if (r.attestationObject) {
       out.response.attestationObject = b64u.enc(r.attestationObject);
       out.response.transports = r.getTransports ? r.getTransports() : [];
@@ -277,7 +302,7 @@ const Verrou = (() => {
     try {
       const opts = await call("/api/verrou/biometrie/options", { method: "POST" });
       const cred = await navigator.credentials.get({ publicKey: toGet(opts) });
-      const res = await call("/api/verrou/biometrie/verifier", { method: "POST", body: { credential: credentialJSON(cred) } });
+      const res = await call("/api/verrou/biometrie/verifier", { method: "POST", body: { credential: credentialJSON(cred), prf: prfOutput(cred) } });
       ceremony = false;
       await opened(res);
     } catch (err) {
@@ -293,7 +318,7 @@ const Verrou = (() => {
     try {
       const opts = await call("/api/verrou/biometrie/options", { method: "POST" });
       const cred = await navigator.credentials.get({ publicKey: toGet(opts) });
-      await call("/api/verrou/confirmer", { method: "POST", body: { credential: credentialJSON(cred) } });
+      await call("/api/verrou/confirmer", { method: "POST", body: { credential: credentialJSON(cred), prf: prfOutput(cred) } });
     } catch (err) {
       throw new Error(bioError(err));
     } finally {
@@ -308,7 +333,7 @@ const Verrou = (() => {
     try {
       const opts = await call("/api/verrou/biometrie/inscription/options", { method: "POST" });
       const cred = await navigator.credentials.create({ publicKey: toCreate(opts) });
-      return await call("/api/verrou/biometrie/inscription", { method: "POST", body: { credential: credentialJSON(cred), attachment: cred.authenticatorAttachment || "" } });
+      return await call("/api/verrou/biometrie/inscription", { method: "POST", body: { credential: credentialJSON(cred), attachment: cred.authenticatorAttachment || "", prf: prfOutput(cred) } });
     } catch (err) {
       if (err.status) throw err;
       throw new Error(bioError(err).replace(/ (Tape|Utilise) ton code PIN\.$/, ""));
@@ -435,8 +460,9 @@ const Verrou = (() => {
     if (!status.configured) { setupPin(); return; }
     if (status.pin.disabled) { disabledScreen(); return; }
     const support = await bioSupport();
-    // après un redémarrage, les données sont encore chiffrées : seul le code PIN (ou de secours) les ouvre
-    const pinFirst = status.vault_open === false;
+    // après un redémarrage, les données sont encore chiffrées : le code PIN (ou de secours) les ouvre, et la biométrie
+    // seulement pour un appareil qui sait les ouvrir (extension PRF)
+    const pinFirst = status.vault_open === false && !(status.passkeys_open_data > 0);
     const canBio = status.passkeys > 0 && support.webauthn && support.hostOk && !pinFirst;
     // le motif du dernier verrouillage (onglet quitté…) ne compte plus après un redémarrage : on explique plutôt l'absence de biométrie
     const restarted = pinFirst && status.passkeys > 0;
@@ -459,18 +485,24 @@ const Verrou = (() => {
       return null;
     } catch (err) {
       if (err.status === 429) { p.fail(err.message); startCountdown(p, err.data.wait || 30); return null; }
-      if (err.status === 423) { disabledScreen(err.message); return null; }
+      if (err.status === 423) {
+        // l'état connu date d'avant cet essai (4 erreurs) : on le relit pour afficher le bon écran
+        try { status = await call("/api/verrou"); } catch { /* serveur muet : la réponse suffit */ }
+        disabledScreen({ wrong: !!err.data.wrong, blocked: err.data.blocked });
+        return null;
+      }
       return { error: err.message };
     }
   }
-  async function disabledScreen(message = "") {
+  async function disabledScreen({ wrong = false, blocked: known } = {}) {
     const support = await bioSupport();
-    const canBio = status && status.passkeys > 0 && support.webauthn && support.hostOk && status.vault_open !== false;
-    const blocked = !status || status.pin.failures >= 10;
-    const why = blocked ? `Après 10 essais incorrects, le code PIN ne suffit plus : déverrouille avec ton code de secours${canBio ? " ou la biométrie" : ""}.`
+    const canBio = status && status.passkeys > 0 && support.webauthn && support.hostOk && (status.vault_open !== false || status.passkeys_open_data > 0);
+    const limit = (status && status.pin.limit) || 5;
+    const blocked = typeof known === "boolean" ? known : !status || status.pin.failures >= limit;
+    const why = blocked ? `Après ${limit} essais incorrects, le code PIN est bloqué et les onglets ouverts ont été verrouillés : déverrouille avec ton code de secours${canBio ? " ou la biométrie" : ""}.`
       : "Ton nouveau code PIN n'a pas encore été choisi : déverrouille avec ton code de secours.";
     const r = screen({ title: blocked ? "Code PIN bloqué" : "Code de secours",
-      text: `${message && blocked ? `${escv(message)} ` : ""}${why}`,
+      text: `${wrong ? "Code incorrect. " : ""}${why}`,
       body: `<div class="verrou-actions"><button type="button" class="btn primary" data-v="rec">${svg("key", 18)} Utiliser le code de secours</button>${canBio ? `<button type="button" class="btn" data-v="bio">${svg("finger", 18)} Biométrie</button>` : ""}</div>
         <div class="pad-msg" data-v="msg" aria-live="assertive"></div>` });
     r.querySelector('[data-v="rec"]').addEventListener("click", () => recoveryScreen(true));
@@ -603,12 +635,14 @@ const Verrou = (() => {
     const delay = ((status && status.background_seconds) || 0) * 1000;
     if (document.visibilityState === "hidden") {
       if (!delay) { lock("arriere-plan", { everywhere: false }); return; }
+      document.body.classList.add("prive");        // écran de confidentialité : rien de lisible en arrière-plan
       hiddenAt = Date.now();
       clearTimeout(bgTimer);
       bgTimer = setTimeout(() => lock("arriere-plan", { everywhere: false }), delay);
     } else {
       clearTimeout(bgTimer);
-      if (hiddenAt && Date.now() - hiddenAt >= delay) lock("arriere-plan", { everywhere: false });
+      if (hiddenAt && Date.now() - hiddenAt >= delay) { lock("arriere-plan", { everywhere: false }); return; }
+      document.body.classList.remove("prive");
       hiddenAt = null;
     }
   });

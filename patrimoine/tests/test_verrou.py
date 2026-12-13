@@ -63,7 +63,17 @@ class SoftKey:
 def clock(monkeypatch):
     t = [1_800_000_000.0]
     monkeypatch.setattr(verrou, "now", lambda: t[0])
+    monkeypatch.setattr(verrou, "mono", lambda: t[0])           # le temps passe pour de vrai : les deux horloges
     return t
+
+
+@pytest.fixture
+def clocks(monkeypatch):
+    """Horloge murale (réglable par l'utilisateur) et horloge monotone (du noyau), séparées."""
+    wall, steady = [1_800_000_000.0], [1000.0]
+    monkeypatch.setattr(verrou, "now", lambda: wall[0])
+    monkeypatch.setattr(verrou, "mono", lambda: steady[0])
+    return wall, steady
 
 
 def locked_out(c):
@@ -125,7 +135,7 @@ def test_wrong_then_right_pin(anon):
     unlock(anon)
     locked_out(anon)
     r = anon.post("/api/verrou/pin", json={"pin": WRONG_PIN})
-    assert r.status_code == 401 and r.json()["tries_before_block"] == 4
+    assert r.status_code == 401 and r.json()["tries_before_block"] == 1
     r = anon.post("/api/verrou/pin", json={"pin": TEST_PIN})
     assert r.status_code == 200 and r.json()["status"]["pin"]["failures"] == 0      # compteur remis à zéro
     assert anon.get("/api/overview", headers={"Authorization": f"Bearer {r.json()['token']}"}).status_code == 200
@@ -133,20 +143,23 @@ def test_wrong_then_right_pin(anon):
 
 def test_progressive_blocks_then_recovery_code_then_new_pin(anon, clock):
     recovery = unlock(anon)["recovery_code"]
+    other_tab = {"Authorization": anon.headers["Authorization"]}                    # un onglet resté ouvert
     locked_out(anon)
-    assert [anon.post("/api/verrou/pin", json={"pin": WRONG_PIN}).status_code for _ in range(4)] == [401] * 4
-    r = anon.post("/api/verrou/pin", json={"pin": WRONG_PIN})                      # 5e échec : premier blocage
-    assert r.status_code == 429 and r.json()["wait"] == 30
+    assert [anon.post("/api/verrou/pin", json={"pin": WRONG_PIN}).status_code for _ in range(2)] == [401] * 2
+    r = anon.post("/api/verrou/pin", json={"pin": WRONG_PIN})                      # 3e échec : 30 s d'attente
+    assert r.status_code == 429 and r.json()["wait"] == 30 and r.json()["tries_before_disable"] == 2
     assert anon.post("/api/verrou/pin", json={"pin": TEST_PIN}).status_code == 429  # même le bon code attend
-    assert anon.get("/api/verrou").json()["pin"]["failures"] == 5                   # sans compter d'essai de plus
-    for wait in (60, 300, 900, 3600):                                               # blocages de plus en plus longs
-        clock[0] += 3601
-        r = anon.post("/api/verrou/pin", json={"pin": WRONG_PIN})
-        assert r.status_code == 429 and r.json()["wait"] == wait
-    clock[0] += 3601
-    r = anon.post("/api/verrou/pin", json={"pin": WRONG_PIN})                      # 10e échec : PIN bloqué
+    assert anon.get("/api/verrou").json()["pin"]["failures"] == 3                   # sans compter d'essai de plus
+    clock[0] += 31
+    r = anon.post("/api/verrou/pin", json={"pin": WRONG_PIN})                      # 4e échec : 2 min
+    assert r.status_code == 429 and r.json()["wait"] == 120 and r.json()["tries_before_disable"] == 1
+    assert anon.get("/api/overview", headers=other_tab).status_code == 200         # onglet encore ouvert
+    clock[0] += 121
+    r = anon.post("/api/verrou/pin", json={"pin": WRONG_PIN})                      # 5e échec : PIN bloqué
     assert r.status_code == 423 and r.json()["disabled"] is True
+    assert anon.get("/api/overview", headers=other_tab).status_code == 401         # tous les onglets refermés
     assert anon.post("/api/verrou/pin", json={"pin": TEST_PIN}).status_code == 423
+    assert anon.get("/api/verrou").json()["pin"]["limit"] == 5
     # retour à l'identification complète : le code de secours
     assert anon.post("/api/verrou/secours", json={"code": "AAAA-BBBB-CCCC-DDDD"}).status_code == 401
     r = anon.post("/api/verrou/secours", json={"code": recovery.lower().replace("-", " ")})
@@ -201,8 +214,8 @@ def test_parallel_guesses_are_counted_one_by_one(home):
         t.start()
     for t in threads:
         t.join()
-    assert results.count(401) == 4 and results.count(429) == 21          # 5 essais évalués, pas un de plus
-    assert verrou.status(con)["pin"]["failures"] == 5
+    assert results.count(401) == 2 and results.count(429) == 23          # 3 essais évalués, pas un de plus
+    assert verrou.status(con)["pin"]["failures"] == 3
 
 
 # --------------------------------------------------------------------------- sessions

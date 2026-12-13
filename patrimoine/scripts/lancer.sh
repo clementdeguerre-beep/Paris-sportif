@@ -25,6 +25,7 @@ fi
 
 if ! running; then
   mkdir -p logs
+  rotate_log logs/app.log        # au-delà de 5 Mo, il devient app.log.1 (voir commun.sh)
   # Une ancienne version tourne peut-être encore : on l'arrête, on attend que le port se libère,
   # puis on met les dépendances à jour si besoin.
   pkill -f "patrimoine dashboard" 2>/dev/null || true

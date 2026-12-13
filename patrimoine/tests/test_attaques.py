@@ -17,6 +17,7 @@ OTHER_PIN = "385027"
 def clock(monkeypatch):
     t = [1_800_000_000.0]
     monkeypatch.setattr(verrou, "now", lambda: t[0])
+    monkeypatch.setattr(verrou, "mono", lambda: t[0])
     return t
 
 
@@ -149,15 +150,15 @@ def test_periodic_session_check_does_not_extend_the_session(clock, client):
 def test_security_journal_and_intrusion_warning(anon):
     unlock(anon)
     anon.headers.pop("Authorization")
-    for _ in range(3):
+    for _ in range(verrou.FREE_TRIES):                     # au-delà, il faudrait attendre (voir test_verrou.py)
         anon.post("/api/verrou/pin", json={"pin": "590271"})
     r = anon.post("/api/verrou/pin", json={"pin": TEST_PIN}).json()
-    assert r["failed_attempts"] == 3                       # l'interface prévient : 3 essais ratés depuis la dernière fois
+    assert r["failed_attempts"] == 2                       # l'interface prévient : 2 essais ratés depuis la dernière fois
     anon.headers["Authorization"] = f"Bearer {r['token']}"
     anon.get("/api/export")
     events = anon.get("/api/verrou/journal").json()
     kinds = [e["event"] for e in events]
-    assert kinds[:2] == ["export", "pin_ok"] and kinds.count("pin_echec") == 3 and "creation" in kinds
+    assert kinds[:2] == ["export", "pin_ok"] and kinds.count("pin_echec") == 2 and "creation" in kinds
     dump = str(events)
     assert TEST_PIN not in dump and "Bearer" not in dump and r["token"] not in dump
     assert anon.post("/api/verrou/pin", json={"pin": TEST_PIN}).json()["failed_attempts"] == 0

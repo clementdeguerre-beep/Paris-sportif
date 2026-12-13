@@ -463,7 +463,7 @@ function monthSwitch(m) {
   const months = m.available.includes(m.id) ? m.available : [m.id, ...m.available];
   return `<div class="month-switch" role="group" aria-label="Mois affiché">
     <button type="button" data-action="month" data-month="${m.prev || ""}" ${m.prev ? "" : "disabled"} aria-label="Mois précédent">${icon("chevron-left")}</button>
-    <select data-change="month" aria-label="Choisir le mois">${months.map((x) => `<option value="${x}" ${x === m.id ? "selected" : ""}>${esc(cap(monthLabel(x)))}${x === m.current ? " (en cours)" : ""}</option>`).join("")}</select>
+    <select data-change="month" aria-label="Choisir le mois">${months.map((x) => `<option value="${esc(x)}" ${x === m.id ? "selected" : ""}>${esc(cap(monthLabel(x)))}${x === m.current ? " (en cours)" : ""}</option>`).join("")}</select>
     <button type="button" data-action="month" data-month="${m.next || ""}" ${m.next ? "" : "disabled"} aria-label="Mois suivant">${icon("chevron-right")}</button>
   </div>`;
 }
@@ -511,7 +511,7 @@ function budgetRows(rows, limit = 99) {
     <div class="budget-row">
       <div class="top"><span class="name">${icon(b.icon, 16)}<span>${esc(b.label)}</span></span>
         <span class="figs"><b>${esc(eur(b.spent))}</b> <span class="muted">/ ${esc(eur(b.budget))}</span></span></div>
-      <div class="meter lg" role="img" aria-label="${esc(`${b.label} : ${eur(b.spent)} sur ${eur(b.budget)}`)}"><i class="${b.state === "ok" ? "" : b.state}" style="width:${clamp(b.pct * 100, 0, 100)}%"></i></div>
+      <div class="meter lg" role="img" aria-label="${esc(`${b.label} : ${eur(b.spent)} sur ${eur(b.budget)}`)}"><i class="${b.state === "ok" ? "" : esc(b.state)}" style="width:${clamp(b.pct * 100, 0, 100)}%"></i></div>
       ${b.state === "over" ? `<div class="status bad">${icon("alert", 13)} Dépassé de ${esc(eur(-b.remaining))}</div>` : b.state === "warning" ? `<div class="status warn">${icon("alert", 13)} Plus que ${esc(eur(b.remaining))} disponibles</div>` : ""}
     </div>`).join("");
 }
@@ -523,7 +523,7 @@ function selectOptions(items, selected, { empty } = {}) {
 }
 function categoryOptions(selected) {
   const groups = [["depense", "Dépenses"], ["revenu", "Revenus"], ["epargne", "Épargne"], ["transfert", "Virements"]];
-  return groups.map(([k, lbl]) => `<optgroup label="${lbl}">${state.meta.categories.filter((c) => c.kind === k).map((c) => `<option value="${c.id}" ${c.id === selected ? "selected" : ""}>${esc(c.label)}</option>`).join("")}</optgroup>`).join("");
+  return groups.map(([k, lbl]) => `<optgroup label="${lbl}">${state.meta.categories.filter((c) => c.kind === k).map((c) => `<option value="${esc(c.id)}" ${c.id === selected ? "selected" : ""}>${esc(c.label)}</option>`).join("")}</optgroup>`).join("");
 }
 
 // ====================================================================== page : vue d'ensemble
@@ -603,7 +603,7 @@ async function renderOverview() {
       <div class="card insight">
         <div class="insight-head">${icon("sparkle", 16)} Analyse du mois</div>
         ${ins.length ? `<p class="insight-main"><b>${esc(ins[0].title)}.</b> ${esc(ins[0].text)}</p>
-          ${ins.length > 1 ? `<ul class="insight-list">${ins.slice(1, 4).map((i) => `<li><span class="tone-${i.tone}">${icon(i.tone === "alerte" ? "alert" : i.tone === "bonne" ? "check" : "info", 16)}</span><span><b>${esc(i.title)}</b> — ${esc(i.text)}</span></li>`).join("")}</ul>` : ""}`
+          ${ins.length > 1 ? `<ul class="insight-list">${ins.slice(1, 4).map((i) => `<li><span class="tone-${esc(i.tone)}">${icon(i.tone === "alerte" ? "alert" : i.tone === "bonne" ? "check" : "info", 16)}</span><span><b>${esc(i.title)}</b> — ${esc(i.text)}</span></li>`).join("")}</ul>` : ""}`
           : '<p class="insight-main">Importe quelques mois de relevés pour obtenir une analyse.</p>'}
         <a href="#/depenses" class="link-btn">Voir le détail des dépenses →</a>
       </div>
@@ -672,7 +672,7 @@ async function renderSpending() {
     <div class="card wide">
       <div class="card-head"><h2>Par catégorie <span class="sub">comparé à ta moyenne des 3 mois précédents</span></h2></div>
       <div>${d.categories.map((c) => `
-        <button class="hbar-row" data-action="filter-cat" data-cat="${c.category}" aria-label="${esc(`${c.label} : ${eur(c.value)}, filtrer les opérations`)}">
+        <button class="hbar-row" data-action="filter-cat" data-cat="${esc(c.category)}" aria-label="${esc(`${c.label} : ${eur(c.value)}, filtrer les opérations`)}">
           <span class="name">${icon(c.icon, 16)}<span>${esc(c.label)}</span></span>
           <span class="hbar-track"><i style="width:${clamp((Math.max(c.value, 0) / maxCat) * 100, 0, 100)}%"></i>${c.budget ? `<span class="mark" style="left:${clamp((c.budget / maxCat) * 100, 0, 100)}%" title="Budget ${esc(eur(c.budget))}"></span>` : ""}</span>
           <span class="val">${esc(eur(c.value))}</span>
@@ -1042,7 +1042,7 @@ function openBankAdd(link = null, paste = null) {
     const all = country.value === "*";
     const shown = banks.filter((b) => !needle || norm(b.name).includes(needle)).slice(0, 80);
     $("#bank-count", dlg).textContent = `${NF0.format(banks.length)} banque${banks.length > 1 ? "s" : ""} disponible${banks.length > 1 ? "s" : ""} (${countryName()})`;
-    listBox.innerHTML = shown.length ? shown.map((b) => `<button type="button" class="bank-item" data-name="${esc(b.name)}" data-country="${esc(b.country)}" data-validity="${b.max_validity || ""}">${icon("bank", 16)}<span>${esc(b.name)}${all ? ` <span class="muted">· ${esc(b.country)}</span>` : ""}</span>${b.beta ? '<span class="badge">bêta</span>' : ""}${b.personal ? "" : '<span class="badge">pro</span>'}</button>`).join("")
+    listBox.innerHTML = shown.length ? shown.map((b) => `<button type="button" class="bank-item" data-name="${esc(b.name)}" data-country="${esc(b.country)}" data-validity="${esc(b.max_validity || "")}">${icon("bank", 16)}<span>${esc(b.name)}${all ? ` <span class="muted">· ${esc(b.country)}</span>` : ""}</span>${b.beta ? '<span class="badge">bêta</span>' : ""}${b.personal ? "" : '<span class="badge">pro</span>'}</button>`).join("")
       : `<div><p class="muted" style="margin:0 0 10px">Aucune banque ne correspond${q.value.trim() ? ` à « ${esc(q.value.trim())} »` : ""} (${esc(countryName())}).</p>${all ? "" : '<button type="button" class="btn small" data-all>Chercher dans tous les pays</button>'}</div>`;
     $("[data-all]", listBox)?.addEventListener("click", () => { country.value = "*"; load(); });
   };
@@ -1081,6 +1081,7 @@ function openBankAdd(link = null, paste = null) {
   });
   // adresse de retour en https (ou ailleurs) : la banque s'ouvre dans un nouvel onglet, on colle l'adresse de retour ici
   const showPasteStep = (bankName, url) => {
+    if (!/^https:\/\//.test(String(url))) return;    // adresse de la banque : https seulement (le serveur le vérifie aussi)
     // quitter l'onglet pour la banque verrouille Patrimoine : après déverrouillage, cette étape revient d'elle-même
     Verrou.setResume({ type: "banque-coller", linkId: link ? link.id : null, bank: bankName, url });
     dlg.addEventListener("close", () => { if (Verrou.isUnlocked()) Verrou.setResume(null); });
@@ -1162,14 +1163,14 @@ async function renderSettings() {
     </form>
     <form class="card" data-form="allocation">
       <div class="card-head"><h2>Allocation cible</h2><span class="muted" id="alloc-sum"></span></div>
-      <div class="form-grid">${Object.entries(m.asset_classes).map(([id, label]) => `<label class="field"><span><span class="swatch" style="background:var(${CLASS_COLORS[id]});margin-right:6px"></span>${esc(label)} (%)</span><input class="input" type="number" min="0" max="100" step="1" name="${id}" value="${esc(target[id] ?? 0)}" data-input="alloc-sum"></label>`).join("")}</div>
+      <div class="form-grid">${Object.entries(m.asset_classes).map(([id, label]) => `<label class="field"><span><span class="swatch" style="background:var(${CLASS_COLORS[id]});margin-right:6px"></span>${esc(label)} (%)</span><input class="input" type="number" min="0" max="100" step="1" name="${esc(id)}" value="${esc(target[id] ?? 0)}" data-input="alloc-sum"></label>`).join("")}</div>
       <div class="hint">Le total doit faire 100 %. Sert aux suggestions de rééquilibrage (page Investissements).</div>
       <div><button class="btn primary">Enregistrer</button></div>
     </form>
   </section>
   <form class="card" data-form="budgets">
     <div class="card-head"><h2>Budgets mensuels</h2><span class="muted" id="budget-sum"></span></div>
-    <div class="form-grid">${expenseCats.map((c) => `<label class="field"><span>${icon(c.icon, 14)} ${esc(c.label)}</span><input class="input" type="number" min="0" step="10" name="${c.id}" placeholder="—" value="${m.budgets[c.id] ?? ""}" data-input="budget-sum"></label>`).join("")}</div>
+    <div class="form-grid">${expenseCats.map((c) => `<label class="field"><span>${icon(c.icon, 14)} ${esc(c.label)}</span><input class="input" type="number" min="0" step="10" name="${esc(c.id)}" placeholder="—" value="${esc(m.budgets[c.id] ?? "")}" data-input="budget-sum"></label>`).join("")}</div>
     <div class="hint">Laisse vide pour ne pas suivre une catégorie. Les remboursements (crédits) sont déduits des dépenses de leur catégorie.</div>
     <div><button class="btn primary">Enregistrer les budgets</button></div>
   </form>
@@ -1208,7 +1209,7 @@ function securityCard(lock, passkeys, events = []) {
       ${passkeys.length ? `<label class="field"><span>Déverrouiller d'abord avec</span><select class="input" data-change="lock-pref">${selectOptions([["pin", "Le code PIN"], ["biometrie", "La biométrie"]], lock.preferred)}</select></label>` : ""}
     </div>
     ${passkeys.length ? `<div class="list">${passkeys.map((k) => `<div class="list-row"><div class="avatar">${icon("lock", 16)}</div>
-      <div class="grow"><div class="name">${esc(k.name)}</div><div class="meta">${k.last_used_at ? `Dernière utilisation ${esc(relTime(k.last_used_at))}` : "Pas encore utilisée"}</div></div>
+      <div class="grow"><div class="name">${esc(k.name)}</div><div class="meta">${k.last_used_at ? `Dernière utilisation ${esc(relTime(k.last_used_at))}` : "Pas encore utilisée"} · ${k.opens_data ? "ouvre aussi tes données après un redémarrage" : "après un redémarrage, le code PIN d'abord"}</div></div>
       <button class="btn ghost icon-only" data-action="bio-remove" data-id="${Number(k.id)}" aria-label="Retirer ${esc(k.name)}">${icon("trash", 16)}</button></div>`).join("")}</div>`
       : '<p class="muted" style="margin:0">Biométrie non activée : seul le code PIN déverrouille Patrimoine.</p>'}
     <div class="actions">

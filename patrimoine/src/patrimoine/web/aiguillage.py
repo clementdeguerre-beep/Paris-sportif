@@ -7,13 +7,22 @@ Avec un certificat (cadenas.py), le serveur regarde sans le consommer le premier
 
 Le schéma vu par l'application (« http » ou « https ») vient de la connexion elle-même, jamais d'un en-tête : la
 biométrie s'en sert pour l'origine attendue (verrou_api.origin).
+
+uvicorn n'a aucun délai pour une connexion neuve qui n'envoie rien, des en-têtes qui arrivent octet par octet ou un
+corps de requête qui n'en finit pas (« slowloris ») : quelques centaines de connexions lentes suffisaient à bloquer
+l'application et à remplir le disque de messages d'erreur. Chaque connexion est donc surveillée ici : délai pour
+chaque étape d'une requête, nombre de connexions borné (la plus ancienne connexion inactive cède sa place), et
+message d'asyncio sur les descripteurs épuisés écrit une fois par minute au plus.
 """
 from __future__ import annotations
 
 import asyncio
+import logging
 import socket
 import ssl
+import time
 
+import h11
 from uvicorn.protocols.http.h11_impl import H11Protocol
 
 from patrimoine import cadenas
@@ -21,6 +30,42 @@ from patrimoine import cadenas
 TLS_RECORD = 0x16              # premier octet d'un « ClientHello » TLS
 FIRST_BYTE_TIMEOUT = 60.0      # connexion ouverte d'avance par le navigateur, sans requête : fermée au bout d'une minute
 HANDSHAKE_TIMEOUT = 30.0
+MAX_CONNECTIONS = 64           # un navigateur en ouvre 6 par adresse : large marge pour plusieurs onglets
+WATCH_EVERY = 1.0              # secondes entre deux vérifications d'une connexion
+# Durée maximale de chaque étape d'une requête. « busy » (l'application prépare la réponse : synchronisation
+# bancaire…) n'a pas de limite ici.
+LIMITS = {
+    "choice": FIRST_BYTE_TIMEOUT + HANDSHAKE_TIMEOUT,   # premier octet puis négociation TLS (délais propres, plus courts)
+    "idle": FIRST_BYTE_TIMEOUT,    # aucune requête en cours (après une réponse, uvicorn ferme déjà au bout de 5 s)
+    "head": 20.0,                  # en-têtes commencés : reçus en entier en 20 s au plus
+    "body": 120.0,                 # corps de la requête (relevé de 15 Mo au plus, envoyé en local)
+    "write": 120.0,                # réponse que le client ne lit pas
+}
+ACCEPT_FLOOD = "socket.accept() out of system resource"
+_open: dict[Aiguillage, None] = {}         # connexions en cours, de la plus ancienne à la plus récente
+
+
+class _OncePerMinute(logging.Filter):
+    """Descripteurs épuisés : asyncio écrit le même message à chaque essai d'acceptation (des centaines de milliers
+    de lignes par minute, 350 Mo en 75 s pendant les essais). Un message par minute suffit à le savoir."""
+
+    def __init__(self, every: float = 60.0) -> None:
+        super().__init__()
+        self.every, self.last, self.dropped = every, -every, 0
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if ACCEPT_FLOOD not in str(record.msg):
+            return True
+        now = time.monotonic()
+        if now - self.last < self.every:
+            self.dropped += 1
+            return False
+        self.last = now
+        return True
+
+
+ACCEPT_FILTER = _OncePerMinute()
+logging.getLogger("asyncio").addFilter(ACCEPT_FILTER)
 
 
 async def _first_byte(transport: asyncio.BaseTransport) -> int | None:
@@ -55,9 +100,70 @@ class Aiguillage(asyncio.Protocol):
         self._attached = False
         self._pending: list[tuple[str, object]] = []
         self._task: asyncio.Task | None = None
+        self._transport: asyncio.BaseTransport | None = None
+        self._timer: asyncio.TimerHandle | None = None
+        self._phase, self._since = "choice", self._loop.time()
+
+    # ------------------------------------------------------------------ surveillance (slowloris)
+    def phase(self) -> str:
+        """Étape de la connexion : choice (premier octet, TLS), idle, head, body, write ou busy."""
+        if not self._attached:
+            return "choice"
+        conn = self._http.conn
+        state = conn.their_state
+        if state is h11.IDLE:
+            return "head" if conn.trailing_data[0] else "idle"
+        if state is h11.SEND_BODY:
+            return "body"
+        transport = self._http.transport
+        if transport is not None and transport.get_write_buffer_size():
+            return "write"
+        return "busy"
+
+    def _note(self) -> str:
+        phase = self.phase()
+        if phase != self._phase:
+            self._phase, self._since = phase, self._loop.time()
+        return phase
+
+    def _watch(self) -> None:
+        self._timer = None
+        if self not in _open:
+            return
+        phase = self._note()
+        limit = LIMITS.get(phase)
+        if limit is not None and self._loop.time() - self._since > limit:
+            self._close()
+            return
+        self._timer = self._loop.call_later(WATCH_EVERY, self._watch)
+
+    def _close(self) -> None:
+        """Ferme tout de suite, sans attendre que le client lise ce qui reste à envoyer."""
+        _open.pop(self, None)
+        transport = self._http.transport if self._attached else self._transport
+        if transport is not None:
+            transport.abort()
+        if self._transport is not None and self._transport is not transport:
+            self._transport.abort()
+
+    @staticmethod
+    def _make_room() -> bool:
+        """Plafond atteint : la connexion la plus anciennement inactive (ou lente) cède sa place, jamais une
+        requête que l'application est en train de traiter."""
+        waiting = [c for c in _open if c._note() != "busy"]
+        if not waiting:
+            return False
+        min(waiting, key=lambda c: c._since)._close()
+        return True
 
     # ------------------------------------------------------------------ choix du protocole
     def connection_made(self, transport: asyncio.BaseTransport) -> None:
+        self._transport = transport
+        if len(_open) >= MAX_CONNECTIONS and not self._make_room():
+            transport.abort()                     # tout est occupé par des requêtes en cours
+            return
+        _open[self] = None
+        self._timer = self._loop.call_later(WATCH_EVERY, self._watch)
         context = cadenas.context()
         if context is None:                       # pas de certificat : http seulement, comme avant
             self._attach(transport)
@@ -91,6 +197,7 @@ class Aiguillage(asyncio.Protocol):
     def _attach(self, transport: asyncio.BaseTransport) -> None:
         self._attached = True
         self._http.connection_made(transport)
+        self._note()
         pending, self._pending = self._pending, []
         for event, arg in pending:
             if event == "data":
@@ -105,6 +212,7 @@ class Aiguillage(asyncio.Protocol):
     def data_received(self, data: bytes) -> None:
         if self._attached:
             self._http.data_received(data)
+            self._note()
         else:
             self._pending.append(("data", data))
 
@@ -115,6 +223,10 @@ class Aiguillage(asyncio.Protocol):
         return True                                # la fermeture se décide au branchement
 
     def connection_lost(self, exc: Exception | None) -> None:
+        _open.pop(self, None)
+        if self._timer is not None:
+            self._timer.cancel()
+            self._timer = None
         if self._attached:
             self._http.connection_lost(exc)
         elif self._task is not None and not self._task.done() and not self._pending:

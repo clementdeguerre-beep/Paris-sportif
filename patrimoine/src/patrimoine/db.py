@@ -167,9 +167,13 @@ CREATE TABLE IF NOT EXISTS auth_passkeys (       -- biométrie : clé publique s
     transports    TEXT NOT NULL DEFAULT '[]',
     name          TEXT NOT NULL,
     created_at    TEXT NOT NULL,
-    last_used_at  TEXT
+    last_used_at  TEXT,
+    prf_salt      TEXT,                              -- « sel » PRF demandé à l'appareil (non secret)
+    prf_slot      TEXT                               -- clé des données enveloppée grâce au secret PRF de l'appareil
 );
 """
+# colonnes ajoutées depuis la création de verrou.sqlite (ALTER TABLE au premier accès d'une base plus ancienne)
+AUTH_ADDED = {"auth_passkeys": {"prf_salt": "TEXT", "prf_slot": "TEXT"}}
 
 TABLES = ["settings", "accounts", "imports", "transactions", "holdings", "valuations", "rules", "budgets", "goals",
           "bank_links", "bank_accounts"]
@@ -203,7 +207,7 @@ def _init_auth() -> None:
                 cols = [r[1] for r in con.execute(f"PRAGMA ancienne.table_info({table})")]
                 keep = [c for c in cols if c in {r[1] for r in con.execute(f"PRAGMA main.table_info({table})")}]
                 names = ", ".join(keep)                      # noms lus dans les deux schémas, jamais saisis
-                con.execute(f"INSERT INTO main.{table}({names}) SELECT {names} FROM ancienne.{table}")
+                con.execute(f"INSERT INTO main.{table}({names}) SELECT {names} FROM ancienne.{table}")  # nosec B608
             con.commit()
             con.execute("DETACH DATABASE ancienne")
         con.commit()
@@ -225,7 +229,22 @@ def connect_auth() -> sqlite3.Connection:
     con.row_factory = sqlite3.Row
     con.execute("PRAGMA journal_mode = WAL")
     con.executescript(SCHEMA_AUTH)
+    _upgrade_auth(con)
     return con
+
+
+def _upgrade_auth(con: sqlite3.Connection) -> None:
+    for table, columns in AUTH_ADDED.items():
+        have = {r[1] for r in con.execute(f"PRAGMA table_info({table})")}   # noms fixes, jamais saisis
+        for name, kind in columns.items():
+            if name in have:
+                continue
+            try:
+                con.execute(f"ALTER TABLE {table} ADD COLUMN {name} {kind}")
+            except sqlite3.OperationalError as exc:      # ajoutée entre-temps par une autre connexion
+                if "duplicate column" not in str(exc):
+                    raise
+    con.commit()
 
 
 def _attach_auth(con: sqlite3.Connection, readonly: bool) -> None:

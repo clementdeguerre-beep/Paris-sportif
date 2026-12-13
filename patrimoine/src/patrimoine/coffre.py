@@ -38,6 +38,7 @@ MAGIC = b"PATRIMOINE-COFFRE-1\n"      # en-tête (et données associées du chif
 NONCE_LEN = 12
 KEY_LEN = 32
 WATCH_EVERY = 2.0                      # secondes entre deux vérifications en arrière-plan
+NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)  # jamais d'écriture à travers un lien symbolique
 
 
 class Ferme(Exception):
@@ -138,7 +139,7 @@ def _prepare_dir() -> Path:
 
 def _acquire_file_lock():
     _prepare_dir()
-    fd = os.open(_lock_path(), os.O_RDWR | os.O_CREAT, 0o600)
+    fd = os.open(_lock_path(), os.O_RDWR | os.O_CREAT | NOFOLLOW, 0o600)
     f = os.fdopen(fd, "r+b")
     try:
         fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -181,9 +182,15 @@ def unseal(k: bytes, blob: bytes) -> bytes:
 
 
 def _write(blob: bytes, target: Path) -> None:
-    """Écriture atomique : fichier temporaire (lisible par soi seul), synchronisé, puis remplacement."""
+    """Écriture atomique : fichier temporaire neuf (lisible par soi seul), synchronisé, puis remplacement.
+    Le temporaire est toujours créé de zéro (O_EXCL, O_NOFOLLOW) : un lien symbolique posé à sa place ne ferait
+    pas écrire le coffre ailleurs, ni tronquer le fichier qu'il désigne."""
     tmp = target.with_name(target.name + ".tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        tmp.unlink()                    # reste d'une écriture interrompue (ou lien posé là)
+    except FileNotFoundError:
+        pass
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | NOFOLLOW, 0o600)
     with os.fdopen(fd, "wb") as f:
         f.write(blob)
         f.flush()

@@ -29,9 +29,10 @@ def cmd_dashboard(args: argparse.Namespace) -> None:
         threading.Timer(1.2, lambda: webbrowser.open(url)).start()
     from patrimoine.web.aiguillage import Aiguillage
     # pas de journal des requêtes (aucune adresse ni recherche dans les journaux), pas de bannière « uvicorn »,
-    # en-têtes X-Forwarded-* ignorés (aucun mandataire devant l'application) ; http et https (cadenas) sur le même port
+    # en-têtes X-Forwarded-* ignorés (aucun mandataire devant l'application) ; http et https (cadenas) sur le même port ;
+    # file d'attente courte (un seul utilisateur) : moins de connexions acceptées d'un coup si les descripteurs manquent
     uvicorn.run("patrimoine.web.api:app", host=config.HOST, port=args.port, log_level="warning", access_log=False,
-                server_header=False, proxy_headers=False, http=Aiguillage)
+                server_header=False, proxy_headers=False, http=Aiguillage, backlog=128)
 
 
 def cmd_demo(_: argparse.Namespace) -> None:

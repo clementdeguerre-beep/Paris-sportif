@@ -473,7 +473,7 @@ def list_transactions(con: sqlite3.Connection, *, month: str | None = None, q: s
     rows = con.execute(f"""SELECT t.id, t.account_id, a.name AS account_name, t.date, t.label, t.extra, t.amount_cents,
                                   t.category, t.category_source, t.note
                            FROM transactions t JOIN accounts a ON a.id = t.account_id {sql_where}
-                           ORDER BY t.date DESC, t.id DESC""", params).fetchall()
+                           ORDER BY t.date DESC, t.id DESC""", params).fetchall()  # nosec B608
     if q:
         needle = normalize(q)
         rows = [r for r in rows if needle in normalize(f"{r['label']} {r['extra']} {r['note']}")
@@ -662,7 +662,8 @@ def export_all(con: sqlite3.Connection) -> dict:
     from patrimoine import __version__
     from patrimoine.db import BACKUP_TABLES
     return {"application": "patrimoine", "version": __version__, "exported_at": now_iso(),
-            "tables": {t: [dict(r) for r in con.execute(f"SELECT * FROM {t}")] for t in BACKUP_TABLES}}
+            "tables": {t: [dict(r) for r in con.execute(f"SELECT * FROM {t}")]  # nosec B608
+                       for t in BACKUP_TABLES}}
 
 
 def wipe(con: sqlite3.Connection, keep_settings: bool = False, commit: bool = True) -> None:
@@ -673,7 +674,7 @@ def wipe(con: sqlite3.Connection, keep_settings: bool = False, commit: bool = Tr
     for t in reversed(TABLES):
         if keep_settings and t == "settings":
             continue
-        con.execute(f"DELETE FROM {t}")
+        con.execute(f"DELETE FROM {t}")  # nosec B608
     con.execute("DELETE FROM sqlite_sequence WHERE name NOT LIKE 'auth_%'")
     if commit:
         con.commit()
@@ -684,7 +685,8 @@ DEMO_FORMAT = "Données de démonstration"
 
 def has_data(con: sqlite3.Connection) -> bool:
     """Y a-t-il quelque chose à perdre : comptes, objectifs, règles ou budgets (saisis, importés ou de démo) ?"""
-    return any(con.execute(f"SELECT 1 FROM {t} LIMIT 1").fetchone() for t in ("accounts", "goals", "rules", "budgets"))
+    return any(con.execute(f"SELECT 1 FROM {t} LIMIT 1").fetchone()  # nosec B608
+               for t in ("accounts", "goals", "rules", "budgets"))
 
 
 def data_origin(con: sqlite3.Connection) -> dict:
@@ -700,7 +702,7 @@ def data_origin(con: sqlite3.Connection) -> dict:
 def account_history(con: sqlite3.Connection, account_id: int) -> int:
     """Opérations, lignes de placement et soldes enregistrés d'un compte : ce que sa suppression effacerait pour de
     bon. Un compte suivi à la main (livret dont on tape le solde) n'a que ses soldes : c'est tout son historique."""
-    return sum(con.execute(f"SELECT COUNT(*) FROM {t} WHERE account_id = ?", (account_id,)).fetchone()[0]
+    return sum(con.execute(f"SELECT COUNT(*) FROM {t} WHERE account_id = ?", (account_id,)).fetchone()[0]  # nosec B608
                for t in ("transactions", "holdings", "valuations"))
 
 
@@ -714,17 +716,74 @@ def _restorable_setting(key: str, raw: str) -> bool:
         return False
 
 
+# Sens des valeurs d'une sauvegarde : c'est un fichier qu'on peut modifier à la main ou recevoir d'un tiers. Une valeur
+# hors de son domaine casserait des pages (date illisible) ou finirait dans l'interface (catégorie inventée) : les
+# dates doivent être de vraies dates ; une catégorie, un type ou une classe inconnus reprennent la valeur neutre.
+_RESTORE_DATES = {("accounts", "balance_date"), ("transactions", "date"), ("valuations", "date"),
+                  ("imports", "date_min"), ("imports", "date_max")}
+_RESTORE_MONTHS = {("goals", "deadline")}                       # échéance d'un objectif : « 2027-06 »
+_RESTORE_STAMPS = {("accounts", "created_at"), ("imports", "created_at"), ("transactions", "created_at"),
+                   ("holdings", "updated_at"), ("rules", "created_at"), ("goals", "created_at")}
+_RESTORE_FALLBACK = {("accounts", "type"): (ACCOUNT_TYPES, "autre"),
+                     ("transactions", "category"): (cats.BY_ID, "autres"),
+                     ("transactions", "category_source"): ({"auto", "regle", "manuel", "transfert"}, "auto"),
+                     ("holdings", "asset_class"): (ASSET_CLASSES, "autres")}
+_RESTORE_REQUIRED = {("rules", "category"): cats.BY_ID,          # règle ou budget sans catégorie connue : ignoré
+                     ("budgets", "category"): {c.id for c in cats.CATEGORIES if c.kind == "depense"}}
+MAX_RESTORED_TEXT = 10_000
+
+
+def _is_date(value: str) -> bool:
+    try:
+        return bool(re.fullmatch(r"\d{4}-\d{2}-\d{2}", value)) and 1900 <= date.fromisoformat(value).year <= 2200
+    except ValueError:
+        return False
+
+
+def _is_month(value: str) -> bool:
+    return bool(re.fullmatch(r"\d{4}-\d{2}", value)) and _is_date(value + "-01")
+
+
+def _is_stamp(value) -> bool:
+    if not isinstance(value, str) or len(value) > 40:
+        return False
+    try:
+        datetime.fromisoformat(value)
+    except ValueError:
+        return False
+    return True
+
+
 def _check_value(table: str, column: str, kind: str, value) -> None:
     """Type attendu, et nombres plausibles : ni infini ni NaN (le lecteur JSON les accepte), ni montant de plus
-    de 1 000 milliards d'euros."""
+    de 1 000 milliards d'euros ; textes bornés, dates lisibles."""
     kind = kind.upper()
     ok = (value is None or (kind.startswith("INTEGER") and isinstance(value, int)
                             and abs(value) <= (MAX_CENTS if column.endswith("_cents") else 2**62))
           or (kind.startswith("REAL") and isinstance(value, (int, float))
               and math.isfinite(value) and abs(value) <= MAX_EUROS)
-          or (kind.startswith("TEXT") and isinstance(value, str)))
+          or (kind.startswith("TEXT") and isinstance(value, str) and len(value) <= MAX_RESTORED_TEXT))
+    if ok and isinstance(value, str) and (table, column) in _RESTORE_DATES:
+        ok = _is_date(value)
+    if ok and isinstance(value, str) and (table, column) in _RESTORE_MONTHS:
+        ok = _is_month(value)
     if not ok:
-        raise ValueError(f"Sauvegarde abîmée : valeur inattendue dans {table}.{column}. Rien n'a été modifié.")
+        raise ValueError(f"Sauvegarde abîmée : valeur inattendue dans {table}.{column}.")
+
+
+def _restorable_row(table: str, row: dict) -> dict | None:
+    """Ligne d'une sauvegarde ramenée aux valeurs que l'application sait afficher (None : ligne ignorée)."""
+    row = dict(row)
+    for (t, column), known in _RESTORE_REQUIRED.items():
+        if t == table and row.get(column) not in known:
+            return None
+    for (t, column), (known, neutral) in _RESTORE_FALLBACK.items():
+        if t == table and column in row and row[column] not in known:
+            row[column] = neutral
+    for t, column in _RESTORE_STAMPS:
+        if t == table and column in row and not _is_stamp(row[column]):
+            row[column] = now_iso()
+    return row
 
 
 def restore_all(con: sqlite3.Connection, data: dict) -> dict:
@@ -741,6 +800,8 @@ def restore_all(con: sqlite3.Connection, data: dict) -> dict:
         if t == "settings":
             rows = [r for r in rows if r.get("key") in DEFAULT_SETTINGS and r.get("key") not in BANK_SETTINGS
                     and isinstance(r.get("value"), str) and _restorable_setting(r["key"], r["value"])]
+        else:
+            rows = [r for r in (_restorable_row(t, r) for r in rows) if r is not None]
         plan[t] = rows
     bank = {k: v for k, v in get_settings(con).items() if k in BANK_SETTINGS}
     counts = {}
@@ -752,7 +813,8 @@ def restore_all(con: sqlite3.Connection, data: dict) -> dict:
                 keys = [k for k in row if k in columns]
                 for k in keys:
                     _check_value(t, k, columns[k], row[k])
-                con.execute(f"INSERT INTO {t}({','.join(keys)}) VALUES ({','.join('?' * len(keys))})",
+                # colonnes : seulement celles du schéma (PRAGMA), valeurs passées en paramètres
+                con.execute(f"INSERT INTO {t}({','.join(keys)}) VALUES ({','.join('?' * len(keys))})",  # nosec B608
                             [row[k] for k in keys])
             counts[t] = len(plan[t])
         for key, value in bank.items():

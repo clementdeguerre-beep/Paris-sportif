@@ -27,6 +27,15 @@ DEPS_STAMP=.venv/.dependances-installees
 deps_signature() { cat requirements.lock pyproject.toml | sha256sum | cut -c1-16; }
 deps_up_to_date() { [ -f "$DEPS_STAMP" ] && [ "$(cat "$DEPS_STAMP")" = "$(deps_signature)" ]; }
 
+# --------------------------------------------------------------------------- journal
+# Journal borné : au-delà de 5 Mo (par défaut), il devient <fichier>.1 et l'ancien .1 est effacé.
+rotate_log() {
+  local file=$1 max=${2:-5000000}
+  if [ -f "$file" ] && [ "$(wc -c < "$file")" -gt "$max" ]; then
+    mv -f "$file" "$file.1"
+  fi
+}
+
 # --------------------------------------------------------------------------- raccourci du lanceur
 # ChromeOS garde en mémoire l'icône d'un raccourci tant que le nom de son fichier ne change pas. Ce nom contient
 # donc l'empreinte de l'icône : une nouvelle icône donne un nouveau raccourci, et les anciens raccourcis

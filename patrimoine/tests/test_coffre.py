@@ -380,5 +380,5 @@ def test_guesses_from_parallel_programs_are_counted_one_by_one(home):
     procs = [subprocess.Popen([sys.executable, "-c", script, WRONG_PIN], env=env, stdout=subprocess.PIPE, text=True)
              for _ in range(7)]
     codes = sorted(int(p.communicate(timeout=120)[0].strip()) for p in procs)
-    assert codes == [401, 401, 401, 401, 429, 429, 429]
-    assert verrou.status(auth)["pin"]["failures"] == 5
+    assert codes == [401, 401, 429, 429, 429, 429, 429]
+    assert verrou.status(auth)["pin"]["failures"] == 3

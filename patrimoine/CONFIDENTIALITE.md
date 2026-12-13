@@ -28,7 +28,10 @@ d'autre.
 **Protection locale** : l'interface est verrouillée par un code PIN, qui n'est jamais enregistré (il
 sert à ouvrir la clé des données, par dérivation argon2id). La biométrie éventuelle reste dans
 l'appareil de la personne :
-Patrimoine n'en garde qu'une clé publique, jamais d'image ni d'empreinte.
+Patrimoine n'en garde qu'une clé publique, jamais d'image ni d'empreinte ; quand l'appareil le
+permet, il lui demande en plus un secret calculé après la reconnaissance (jamais enregistré), qui
+ouvre la clé des données après un redémarrage. Cinq codes PIN erronés bloquent le PIN et verrouillent
+tous les onglets ouverts.
 Le serveur n'écoute que sur l'ordinateur (127.0.0.1) et refuse les requêtes envoyées par
 d'autres sites ouverts dans le navigateur. Les échanges entre le navigateur et Patrimoine restent
 dans l'ordinateur ; ils peuvent en plus être chiffrés (https) avec un certificat propre à

@@ -362,6 +362,7 @@ code { font-family: ui-monospace, "SFMono-Regular", Menlo, monospace; font-size:
 /* ------------------------------------------------------------------ verrouillage (code PIN, biométrie) */
 body.verrouille { overflow: hidden; }
 body.verrouille .app, body.verrouille #modal-root, body.verrouille #toast, body.verrouille #tooltip { visibility: hidden; }
+body.prive .app, body.prive #modal-root, body.prive #toast, body.prive #tooltip { visibility: hidden; }   /* onglet en arrière-plan */
 .verrou {
   position: fixed; inset: 0; z-index: 100; overflow-y: auto; display: grid; place-items: center; padding: 28px 16px;
   background: radial-gradient(900px 520px at 50% -12%, rgba(167, 139, 250, 0.18), transparent 62%), var(--bg);
