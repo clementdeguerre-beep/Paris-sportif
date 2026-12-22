@@ -2,6 +2,17 @@
 # dans tennis-value/data/snapshots/. Sur l'ordinateur :
 #   git pull && .venv/bin/tennisvalue import-odds
 # Prérequis : secret ODDS_API_KEY (Settings > Secrets and variables > Actions).
+#
+# Sécurité (chaîne d'approvisionnement) :
+# - le relevé (code de tennis-value et ses dépendances, avec la clé de l'API) tourne SANS droit d'écriture sur le
+#   dépôt ; ses dépendances sont figées par empreinte (.github/securite/requirements-releve.lock, auditées chaque
+#   lundi par audit-patrimoine.yml) et installées sans aucune compilation ;
+# - seule la seconde tâche peut écrire dans le dépôt ; elle n'exécute ni tennis-value ni ses dépendances, et
+#   n'accepte que de nouveaux relevés CSV compressés (.github/securite/verifier_releve.py) ;
+# - actions épinglées par empreinte de commit (mises à jour proposées par Dependabot, 7 jours après leur sortie).
+# Mise à jour des dépendances figées, depuis .github/securite (versions publiées depuis au moins 7 jours) :
+#   uv pip compile --generate-hashes --exclude-newer <date d'il y a 7 jours> --python-version 3.12 \
+#     --python-platform x86_64-unknown-linux-gnu --output-file requirements-releve.lock ../../tennis-value/pyproject.toml
 name: Relevé des cotes
 
 on:
@@ -12,38 +23,93 @@ on:
     - cron: "31 7-19/3 * * *"
   workflow_dispatch:
 
-permissions:
-  contents: write
+permissions: {}
 
 concurrency:
   group: fetch-odds
+  cancel-in-progress: false
 
 jobs:
-  fetch-odds:
+  releve:
+    name: Relevé (lecture seule)
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      contents: read # lire le code ; aucun droit d'écriture pour le code et les dépendances de tennis-value
+    outputs:
+      nouveau: ${{ steps.nouveaux.outputs.nouveau }}
     defaults:
       run:
         working-directory: tennis-value
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-python@v6
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: "3.12"
-          cache: pip
-          cache-dependency-path: tennis-value/pyproject.toml
-      # Installation éditable : les chemins (data/snapshots…) restent relatifs au dépôt.
-      - run: pip install -e .
+      - name: Dépendances figées (vérifiées par empreinte, sans compilation)
+        run: |
+          python -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/python" -m pip install --disable-pip-version-check --no-input --require-hashes \
+            --no-deps --only-binary :all: -r ../.github/securite/requirements-releve.lock
       - name: Relevé des cotes
         env:
           ODDS_API_KEY: ${{ secrets.ODDS_API_KEY }}
-        run: tennisvalue fetch-odds --export
-      - name: Enregistrement dans le dépôt
+          PYTHONPATH: src
         run: |
-          if [ -z "$(git status --porcelain data/snapshots)" ]; then echo "Aucun nouveau relevé."; exit 0; fi
+          "$RUNNER_TEMP/venv/bin/python" -m tennisvalue.cli fetch-odds --export
+      - name: Nouveaux relevés
+        id: nouveaux
+        run: |
+          mkdir -p "$RUNNER_TEMP/releve"
+          n=0
+          while IFS= read -r -d '' f; do
+            rel="${f#data/snapshots/}"
+            mkdir -p "$RUNNER_TEMP/releve/$(dirname "$rel")"
+            cp -- "$f" "$RUNNER_TEMP/releve/$rel"
+            n=$((n + 1))
+          done < <(git ls-files -z --others --exclude-standard -- data/snapshots)
+          echo "Nouveaux relevés : $n"
+          if [ "$n" -gt 0 ]; then echo "nouveau=true" >> "$GITHUB_OUTPUT"; else echo "nouveau=false" >> "$GITHUB_OUTPUT"; fi
+      - name: Relevé transmis à la tâche d'enregistrement
+        if: steps.nouveaux.outputs.nouveau == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: releve
+          path: ${{ runner.temp }}/releve/
+          if-no-files-found: error
+          retention-days: 1
+
+  enregistrement:
+    name: Enregistrement dans le dépôt
+    needs: releve
+    if: needs.releve.outputs.nouveau == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write # ajouter le relevé vérifié au dépôt (git push)
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: true # pour le git push ci-dessous ; aucun code du relevé n'est exécuté ici
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: releve
+          path: ${{ runner.temp }}/releve
+      - name: Vérification (nouveaux relevés CSV seulement)
+        run: python3 .github/securite/verifier_releve.py "$RUNNER_TEMP/releve" tennis-value/data/snapshots
+      - name: Enregistrement
+        run: |
+          git add -- tennis-value/data/snapshots
+          if git diff --cached --quiet; then echo "Aucun nouveau relevé."; exit 0; fi
+          if git diff --cached --name-status --no-renames \
+              | grep -Ev '^A[[:space:]]+tennis-value/data/snapshots/[0-9]{4}-[0-9]{2}/[0-9]{8}T[0-9]{6}Z\.csv\.gz$'; then
+            echo "::error::Changement inattendu ci-dessus : rien n'est enregistré."
+            exit 1
+          fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add data/snapshots
           git commit -m "Relevé des cotes $(date -u +%Y-%m-%dT%H:%MZ)"
-          for i in 1 2 3; do git pull --rebase && git push && exit 0; sleep 10; done
+          for _ in 1 2 3; do git pull --rebase && git push && exit 0; sleep 10; done
           exit 1

@@ -3,7 +3,8 @@
 # le commit ou la pull request, et GitHub prévient par e-mail.
 #
 #   dépôt     : aucun secret dans tout l'historique, toutes branches confondues (gitleaks) ; workflows de
-#               Patrimoine et configuration Dependabot sans faille connue (zizmor) ; outils de la CI sans faille
+#               Patrimoine, du relevé des cotes et configuration Dependabot sans faille connue (zizmor) ;
+#               vérificateur des relevés de cotes testé ; outils de la CI sans faille
 #   analyse   : code Python de Patrimoine (bandit) ; dépendances figées de l'application et des tests (pip-audit)
 #   tests     : toute la suite de tests (verrou, attaques rejouées, audit n° 4) sous Python 3.11 et 3.13
 #   codeql    : analyse approfondie du Python et du JavaScript (résultats dans l'onglet Security)
@@ -71,12 +72,15 @@ jobs:
         run: |
           python -m venv "$RUNNER_TEMP/outils"
           "$RUNNER_TEMP/outils/bin/python" -m pip install --require-hashes -r .github/securite/requirements-ci.lock
-      - name: Workflows de Patrimoine et Dependabot (zizmor)
+      - name: Workflows de Patrimoine, du relevé des cotes et Dependabot (zizmor)
         env:
           GH_TOKEN: ${{ github.token }}      # lecture seule : vérifie aussi les actions épinglées auprès de GitHub
         run: |
           "$RUNNER_TEMP/outils/bin/zizmor" --min-severity low \
-            .github/workflows/audit-patrimoine.yml .github/workflows/securite-patrimoine.yml .github/dependabot.yml
+            .github/workflows/audit-patrimoine.yml .github/workflows/securite-patrimoine.yml \
+            .github/workflows/fetch-odds.yml .github/dependabot.yml
+      - name: Vérificateur des relevés de cotes (tests)
+        run: python -m unittest discover -s .github/securite -p "test_*.py" -v
       - name: Outils de la CI sans faille connue (pip-audit)
         run: |
           "$RUNNER_TEMP/outils/bin/pip-audit" --strict --progress-spinner off --require-hashes --disable-pip \
