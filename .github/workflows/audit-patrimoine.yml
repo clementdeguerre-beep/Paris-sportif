@@ -1,0 +1,70 @@
+# Audit des dépendances de Patrimoine : cherche les failles connues (base de PyPI / OSV) dans les versions figées
+# de l'application (patrimoine/requirements.lock), des tests (requirements-test.lock), des outils de la CI
+# (.github/securite/requirements-ci.lock) et du relevé des cotes (.github/securite/requirements-releve.lock).
+# Échoue, et GitHub prévient par e-mail, si l'une d'elles est vulnérable : il suffit alors de mettre la dépendance
+# à jour (voir le README de Patrimoine ; pour le relevé des cotes, l'en-tête de fetch-odds.yml).
+# Aucun secret ni aucune donnée : seule la liste des dépendances est lue.
+#
+# Quand : à chaque modification des dépendances, chaque lundi matin, ou à la main (onglet Actions).
+# GitHub ne lance les tâches planifiées que depuis la branche par défaut : ce même fichier y est présent, et la
+# tâche du lundi y audite la branche où vit Patrimoine.
+name: Audit des dépendances (Patrimoine)
+
+on:
+  push:
+    paths:
+      - "patrimoine/requirements*.lock"
+      - "patrimoine/pyproject.toml"
+      - ".github/securite/**"
+      - ".github/workflows/audit-patrimoine.yml"
+  pull_request:
+    paths:
+      - "patrimoine/requirements*.lock"
+      - "patrimoine/pyproject.toml"
+      - ".github/securite/**"
+      - ".github/workflows/audit-patrimoine.yml"
+  schedule:
+    - cron: "17 5 * * 1"          # lundi 5 h 17 UTC (6 h 17 à Paris en hiver)
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: audit-patrimoine-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  audit:
+    name: Failles connues des dépendances
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      PATRIMOINE_BRANCH: claude/magical-cray-hh3qpu
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      # tâche planifiée (lancée depuis la branche par défaut) ou branche sans Patrimoine : on audite sa branche
+      - name: Branche de Patrimoine
+        if: ${{ github.event_name == 'schedule' || hashFiles('patrimoine/requirements.lock') == '' }}
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          ref: ${{ env.PATRIMOINE_BRANCH }}
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.11"
+      - name: Outil d'audit (version figée par empreinte)
+        run: |
+          python -m venv "$RUNNER_TEMP/outils"
+          "$RUNNER_TEMP/outils/bin/python" -m pip install --disable-pip-version-check --no-input --require-hashes \
+            -r .github/securite/requirements-ci.lock
+      - name: Failles connues dans les versions figées
+        run: |
+          echo "Branche auditée : $(git rev-parse --abbrev-ref HEAD) ($(git rev-parse --short HEAD))"
+          for lock in patrimoine/requirements.lock patrimoine/requirements-test.lock \
+              .github/securite/requirements-ci.lock .github/securite/requirements-releve.lock; do
+            echo "== $lock"
+            "$RUNNER_TEMP/outils/bin/pip-audit" --strict --progress-spinner off --require-hashes --disable-pip -r "$lock"
+          done

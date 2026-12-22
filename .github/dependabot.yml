@@ -1,0 +1,41 @@
+# Dependabot : propose chaque semaine la mise à jour des actions GitHub des workflows de Patrimoine (épinglées par
+# empreinte de commit), une pull request groupée par branche. Une nouvelle version n'est proposée qu'après 7 jours :
+# le temps qu'une version piégée soit repérée et retirée.
+# Le workflow du relevé des cotes (fetch-odds.yml) en fait partie : ses actions sont épinglées de la même façon.
+# Les dépendances Python sont figées dans des fichiers .lock que Dependabot ne lit pas : l'audit hebdomadaire
+# (audit-patrimoine.yml) y cherche les failles connues, et le README de Patrimoine explique la mise à jour.
+version: 2
+updates:
+  # branche de Patrimoine (workflows lancés à chaque modification)
+  - package-ecosystem: github-actions
+    directory: /
+    target-branch: claude/magical-cray-hh3qpu
+    schedule:
+      interval: weekly
+      day: monday
+      time: "07:00"
+      timezone: Europe/Paris
+    cooldown:
+      default-days: 7
+    groups:
+      actions:
+        patterns: ["*"]
+    commit-message:
+      prefix: "CI"
+    open-pull-requests-limit: 2
+  # branche par défaut (tâches planifiées du lundi)
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: "07:00"
+      timezone: Europe/Paris
+    cooldown:
+      default-days: 7
+    groups:
+      actions:
+        patterns: ["*"]
+    commit-message:
+      prefix: "CI"
+    open-pull-requests-limit: 2
