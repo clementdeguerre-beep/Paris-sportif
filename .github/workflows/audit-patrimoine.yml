@@ -1,7 +1,8 @@
 # Audit des dépendances de Patrimoine : cherche les failles connues (base de PyPI / OSV) dans les versions figées
-# de l'application (patrimoine/requirements.lock), des tests (requirements-test.lock) et des outils de la CI
-# (.github/securite/requirements-ci.lock). Échoue, et GitHub prévient par e-mail, si l'une d'elles est vulnérable :
-# il suffit alors de mettre la dépendance à jour (voir le README de Patrimoine).
+# de l'application (patrimoine/requirements.lock), des tests (requirements-test.lock), des outils de la CI
+# (.github/securite/requirements-ci.lock) et du relevé des cotes (.github/securite/requirements-releve.lock).
+# Échoue, et GitHub prévient par e-mail, si l'une d'elles est vulnérable : il suffit alors de mettre la dépendance
+# à jour (voir le README de Patrimoine ; pour le relevé des cotes, l'en-tête de fetch-odds.yml).
 # Aucun secret ni aucune donnée : seule la liste des dépendances est lue.
 #
 # Quand : à chaque modification des dépendances, chaque lundi matin, ou à la main (onglet Actions).
@@ -62,7 +63,8 @@ jobs:
       - name: Failles connues dans les versions figées
         run: |
           echo "Branche auditée : $(git rev-parse --abbrev-ref HEAD) ($(git rev-parse --short HEAD))"
-          for lock in patrimoine/requirements.lock patrimoine/requirements-test.lock .github/securite/requirements-ci.lock; do
+          for lock in patrimoine/requirements.lock patrimoine/requirements-test.lock \
+              .github/securite/requirements-ci.lock .github/securite/requirements-releve.lock; do
             echo "== $lock"
             "$RUNNER_TEMP/outils/bin/pip-audit" --strict --progress-spinner off --require-hashes --disable-pip -r "$lock"
           done
