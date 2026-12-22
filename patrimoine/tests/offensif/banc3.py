@@ -380,8 +380,10 @@ def a29():
             hits.append(f"{h} → 200")
     # websocket, HTTP/1.0 sans Host, URL absolue vers un autre hôte
     raw = []
-    for req in (b"GET /api/export HTTP/1.1\r\nHost: localhost:8519\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
-                b"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+    # clé d'exemple WebSocket (RFC 6455), calculée et non écrite en clair pour ne pas ressembler à un secret
+    ws = (b"GET /api/export HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+          b"Sec-WebSocket-Key: " + base64.b64encode(b"the sample nonce") + b"\r\nSec-WebSocket-Version: 13\r\n\r\n")
+    for req in (ws,
                 b"GET /api/export HTTP/1.0\r\n\r\n",
                 b"GET /api/export HTTP/1.1\r\nHost: localhost:8519\r\nAuthorization: Bearer \r\nConnection: close\r\n\r\n",
                 b"GET http://evil.example/api/export HTTP/1.1\r\nHost: localhost:8519\r\nConnection: close\r\n\r\n",

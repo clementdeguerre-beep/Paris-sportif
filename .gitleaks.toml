@@ -1,0 +1,13 @@
+# Configuration gitleaks du dépôt : toutes les règles par défaut, plus une exception pour un faux positif connu.
+# L'audit de sécurité (.github/workflows) lance gitleaks sans option de config : ce fichier est lu automatiquement
+# à la racine du dépôt.
+title = "Paris-sportif — gitleaks"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = """Clé d'exemple WebSocket de la RFC 6455 (base64 de « the sample nonce »), utilisée comme charge de \
+test par un banc offensif (patrimoine/tests/offensif/banc3.py). Ce n'est pas un secret. Le code ne l'écrit plus \
+en clair (elle est calculée), mais elle reste présente dans un commit de l'historique, que gitleaks examine."""
+regexes = ['''dGhlIHNhbXBsZSBub25jZQ==''']
