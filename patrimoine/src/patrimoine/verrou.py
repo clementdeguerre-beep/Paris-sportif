@@ -28,6 +28,7 @@ from __future__ import annotations
 import base64
 import fcntl
 import hashlib
+import hmac
 import json
 import logging
 import os
@@ -102,6 +103,7 @@ SLOT_AAD = b"patrimoine-cle-des-donnees-1"
 # demandé. Ce secret n'est jamais stocké ; la clé des données est enveloppée par une clé qui en est dérivée.
 PRF_INFO = b"patrimoine-prf-1:"
 PRF_SALT_INFO = b"patrimoine-prf-sel-1:"
+TAG_INFO = b"patrimoine-etiquette-cle-d-acces-1"
 PIN_FIRST = ("Patrimoine vient de démarrer : déverrouille une première fois avec ton code PIN (il ouvre tes "
              "données chiffrées). Ensuite, la biométrie suffit.")
 VAULT_UNREADABLE = ("Le code est bon, mais le fichier chiffré des données (patrimoine.coffre) est illisible : abîmé "
@@ -111,6 +113,9 @@ UNREADABLE_COUNTED = ("Le code ouvre le fichier du verrou, mais le fichier chiff
                       "illisible : abîmé ou modifié. Par prudence, cet essai compte comme un essai raté. Remets une copie "
                       "intacte de ce fichier si tu en as une ; sinon, « patrimoine verrou reinitialiser » repart de zéro "
                       "et tu pourras restaurer une sauvegarde exportée.")
+DEVICE_UNKNOWN = ("Cet appareil biométrique n'est pas reconnu : inscrit avant une mise à jour de sécurité, ou ajouté "
+                  "par un autre programme. Déverrouille avec ton code PIN, puis ajoute-le de nouveau dans Réglages → "
+                  "Verrouillage.")
 UNWRITABLE = ("Le fichier du verrou (verrou.sqlite) ne peut pas être modifié en ce moment : disque plein, fichier en "
               "lecture seule ou tenu par un autre programme. Par prudence, le code n'a pas été vérifié et rien n'a été "
               "ouvert. Libère de la place ou ferme l'autre programme, puis réessaie.")
@@ -310,6 +315,26 @@ def open_prf_slot(slot: str | None, output: bytes | None, credential_id: str) ->
         return AESGCM(_prf_key(output, credential_id)).decrypt(nonce, sealed, SLOT_AAD + b":prf")
     except (InvalidTag, ValueError, KeyError, TypeError, AttributeError):
         return None
+
+
+def passkey_tag(data_key: bytes, credential_id: str, public_key: bytes) -> str:
+    """Étiquette d'un appareil biométrique inscrit par Patrimoine : HMAC de son identifiant et de sa clé publique,
+    avec une clé tirée de la clé des données. Un programme qui écrit dans verrou.sqlite sans connaître cette clé ne
+    peut ni ajouter un appareil à lui, ni remplacer la clé publique d'un appareil inscrit."""
+    tag_key = HKDF(algorithm=hashes.SHA256(), length=32, salt=None, info=TAG_INFO).derive(bytes(data_key))
+    return hmac.new(tag_key, credential_id.encode() + b"\x00" + bytes(public_key), "sha256").hexdigest()
+
+
+def _trusted(row: sqlite3.Row, data_key: bytes) -> bool:
+    """Appareil inscrit par Patrimoine avec ces données ? Une valeur étrangère vaut « non » (et un nombre à la place
+    de la clé publique n'est jamais converti en octets : bytes(10**12) réserverait un téraoctet)."""
+    tag, cred_id, public_key = row["tag"], row["credential_id"], row["public_key"]
+    if not (isinstance(tag, str) and isinstance(cred_id, str) and isinstance(public_key, bytes)):
+        return False
+    try:
+        return hmac.compare_digest(tag, passkey_tag(data_key, cred_id, public_key))
+    except (TypeError, ValueError, UnicodeError):          # caractères non ASCII dans l'étiquette, demi-caractères…
+        return False
 
 
 # --------------------------------------------------------------------------- stockage
@@ -844,6 +869,7 @@ def open_vault_with_pin(con: sqlite3.Connection, pin: str) -> str | None:
     montrer une fois), sinon None."""
     with _attempts:
         recovery = _unlock_with_pin(con, pin)
+        _purge_untrusted(con)
         _record(con, None, ("pin_ok", "ligne de commande"))
         return recovery
 
@@ -971,9 +997,10 @@ def _verified_pin(con: sqlite3.Connection, pin: str) -> None:
 def _opened(con: sqlite3.Connection, event: str, method: str, must_change: bool = False) -> dict:
     """Session ouverte ; on signale les essais ratés depuis la dernière ouverture (tentative d'intrusion ?)."""
     failed = failures_since_last_success(con)
+    removed = _purge_untrusted(con)
     _record(con, None, (event, ""))
     return {"token": open_session(con, method, must_change=must_change), "must_change": must_change,
-            "failed_attempts": failed}
+            "failed_attempts": failed} | ({"removed_devices": removed} if removed else {})
 
 
 def unlock_pin(con: sqlite3.Connection, pin: str) -> dict:
@@ -1129,7 +1156,34 @@ def check_host(host: str) -> None:
         raise LockError(400, f"La biométrie fonctionne seulement à l'adresse localhost (pas {host}).")
 
 
+def _purge_untrusted(con: sqlite3.Connection, only_id: int | None = None) -> int:
+    """Données ouvertes : retire les appareils que Patrimoine n'a pas inscrits avec ces données (sans étiquette, ou
+    avec une fausse). Ils ne peuvent rien prouver ; un appareil inscrit par une version précédente se réinscrit
+    (décision C2). Si verrou.sqlite refuse l'écriture, ils restent là, mais refusés à chaque usage."""
+    if not coffre.is_open():
+        return 0
+    key = coffre.key()
+    where, args = (" WHERE id = ?", (only_id,)) if only_id is not None else ("", ())
+    bad = [r["id"] for r in con.execute("SELECT * FROM auth_passkeys" + where, args) if not _trusted(r, key)]
+    if not bad:
+        return 0
+    try:
+        con.executemany("DELETE FROM auth_passkeys WHERE id = ?", [(i,) for i in bad])
+        if not con.execute("SELECT COUNT(*) FROM auth_passkeys").fetchone()[0]:
+            _set(con, {"preferred": "pin"})
+        for _ in bad:
+            _note(con, "bio_retrait", "appareil non reconnu")
+        con.commit()
+    except sqlite3.Error:
+        _rollback(con)
+        log.warning("appareils biométriques non reconnus : retrait impossible pour l'instant")
+        return 0
+    invalidate_policy()
+    return len(bad)
+
+
 def list_passkeys(con: sqlite3.Connection) -> list[dict]:
+    _purge_untrusted(con)
     return [{"id": r["id"], "name": r["name"], "created_at": r["created_at"], "last_used_at": r["last_used_at"],
              "opens_data": bool(r["prf_slot"])}
             for r in con.execute("SELECT id, name, created_at, last_used_at, prf_slot FROM auth_passkeys ORDER BY id")]
@@ -1206,11 +1260,12 @@ def register_passkey(con: sqlite3.Connection, credential: dict, origin: str, att
         "Téléphone ou clé de sécurité" if attachment == "cross-platform" else "Clé d'accès")
     name = f"{label} · ajoutée le {date.today().strftime('%d/%m/%Y')}"
     try:
+        cred_id = bytes_to_base64url(verified.credential_id)
         cur = con.execute("INSERT INTO auth_passkeys(credential_id, public_key, sign_count, transports, name, created_at, "
-                          "prf_salt) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                          (bytes_to_base64url(verified.credential_id), verified.credential_public_key,
-                           verified.sign_count, json.dumps(transports), name,
-                           datetime.now().isoformat(timespec="seconds"), _prf_salt(con)))
+                          "prf_salt, tag) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                          (cred_id, verified.credential_public_key, verified.sign_count, json.dumps(transports), name,
+                           datetime.now().isoformat(timespec="seconds"), _prf_salt(con),
+                           passkey_tag(coffre.key(), cred_id, verified.credential_public_key)))
     except sqlite3.IntegrityError as exc:
         raise LockError(409, "Cette clé d'accès est déjà enregistrée.") from exc
     con.commit()
@@ -1237,6 +1292,7 @@ def authentication_options(con: sqlite3.Connection) -> dict:
                                           UserVerificationRequirement)
     if not configured(con):
         raise LockError(409, "Aucun code PIN n'est encore défini.")
+    _purge_untrusted(con)
     rows = con.execute("SELECT id, credential_id, transports, prf_salt, prf_slot FROM auth_passkeys").fetchall()
     if not rows:
         raise LockError(404, "Aucune biométrie n'est enregistrée : utilise ton code PIN.")
@@ -1283,6 +1339,10 @@ def _verify_assertion(con: sqlite3.Connection, credential: dict, origin: str) ->
     if row is None:
         log_event(con, "bio_echec", "clé inconnue")
         raise LockError(401, "Cette clé d'accès n'est pas (ou plus) enregistrée dans Patrimoine.")
+    if coffre.is_open() and not _trusted(row, coffre.key()):
+        _purge_untrusted(con, row["id"])
+        _record(con, None, ("bio_echec", "appareil non reconnu"))
+        raise LockError(401, DEVICE_UNKNOWN)
     try:
         verified = verify_authentication_response(credential=credential, expected_challenge=challenge,
                                                   expected_rp_id=RP_ID, expected_origin=origin,
@@ -1313,7 +1373,10 @@ def unlock_passkey(con: sqlite3.Connection, credential: dict, origin: str, prf: 
             if key is None:
                 log_event(con, "bio_echec", "données non ouvertes (secret de l'appareil absent ou différent)")
                 raise LockError(409, PIN_FIRST, pin_first=True)
-            _open_vault(con, key)
+            if not _trusted(row, key):              # étiquette absente ou fausse : rien n'est ouvert
+                _record(con, None, ("bio_echec", "appareil non reconnu"))
+                raise LockError(401, DEVICE_UNKNOWN)
+            _open_vault(con, key)                   # et la clé doit ouvrir les données
         # la biométrie prouve l'identité : le PIN redevient utilisable s'il était bloqué
         _prove(con, "pin_failures")
         return _opened(con, "bio_ok", "biometrie")
@@ -1322,6 +1385,8 @@ def unlock_passkey(con: sqlite3.Connection, credential: dict, origin: str, prf: 
 def confirm_passkey(con: sqlite3.Connection, session: Session, credential: dict, origin: str,
                     prf: str | None = None) -> None:
     with _attempts:
+        if not coffre.is_open():                    # appareil vérifiable seulement données ouvertes
+            raise LockError(401, "Patrimoine vient d'être verrouillé : déverrouille-le de nouveau, puis recommence.")
         row = _verify_assertion(con, credential, origin)
         _keep_prf(con, row, prf_output(prf))
         session.confirmed_until = mono() + CONFIRM_TTL

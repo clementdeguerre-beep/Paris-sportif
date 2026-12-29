@@ -12,7 +12,7 @@ const Verrou = (() => {
   let unlocked = false;
   let hooks = { onUnlock: async () => {}, onLock: () => {}, onResume: async () => {} };
   let resume = null;                // étape à reprendre après déverrouillage (données simples, ex. coller l'adresse de la banque)
-  let unlockInfo = {};              // ce que le serveur signale à l'ouverture (essais ratés depuis la dernière fois)
+  let unlockInfo = {};              // ce que le serveur signale à l'ouverture (essais ratés, appareils retirés)
   let lastActivity = Date.now();
   let lastBeat = 0;
   let hiddenAt = null;
@@ -566,7 +566,7 @@ const Verrou = (() => {
   async function opened(res) {
     token = res.token;
     status = res.status || status;
-    unlockInfo = { failedAttempts: res.failed_attempts || 0 };
+    unlockInfo = { failedAttempts: res.failed_attempts || 0, removedDevices: res.removed_devices || 0 };
     if (res.must_change) { newPin(); return; }
     // premier déverrouillage après la mise à jour : les données viennent d'être chiffrées avec un nouveau code de secours
     if (res.recovery_code) {

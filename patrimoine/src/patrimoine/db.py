@@ -169,11 +169,12 @@ CREATE TABLE IF NOT EXISTS auth_passkeys (       -- biométrie : clé publique s
     created_at    TEXT NOT NULL,
     last_used_at  TEXT,
     prf_salt      TEXT,                              -- « sel » PRF demandé à l'appareil (non secret)
-    prf_slot      TEXT                               -- clé des données enveloppée grâce au secret PRF de l'appareil
+    prf_slot      TEXT,                              -- clé des données enveloppée grâce au secret PRF de l'appareil
+    tag           TEXT                               -- étiquette calculée avec la clé des données (inscrit par Patrimoine)
 );
 """
 # colonnes ajoutées depuis la création de verrou.sqlite (ALTER TABLE au premier accès d'une base plus ancienne)
-AUTH_ADDED = {"auth_passkeys": {"prf_salt": "TEXT", "prf_slot": "TEXT"}}
+AUTH_ADDED = {"auth_passkeys": {"prf_salt": "TEXT", "prf_slot": "TEXT", "tag": "TEXT"}}
 
 TABLES = ["settings", "accounts", "imports", "transactions", "holdings", "valuations", "rules", "budgets", "goals",
           "bank_links", "bank_accounts"]

@@ -1911,6 +1911,10 @@ window.addEventListener("hashchange", route);
       if (info.failedAttempts) {
         toast(`Attention : ${info.failedAttempts} essai${info.failedAttempts > 1 ? "s" : ""} raté${info.failedAttempts > 1 ? "s" : ""} depuis ta dernière ouverture. Détail dans Réglages → Verrouillage.`, "error");
       }
+      if (info.removedDevices) {
+        const n = info.removedDevices, s = n > 1 ? "s" : "";
+        toast(`Par sécurité, ${n} appareil${s} biométrique${s} inscrit${s} avant cette mise à jour (ou ajouté${s} par un autre programme) ${n > 1 ? "ont" : "a"} été retiré${s}. Ajoute ton appareil de nouveau dans Réglages → Verrouillage.`, "error");
+      }
     },
     onResume: async (data) => {
       if (data && data.type === "banque-coller" && /^https:\/\//.test(String(data.url || ""))) {
