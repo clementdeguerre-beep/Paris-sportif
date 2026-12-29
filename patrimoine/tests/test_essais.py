@@ -1,8 +1,11 @@
-"""Essais de code (invariant I3) : chaque essai de PIN ou de code de secours est compté AVANT d'être vérifié.
+"""Essais de code (invariants I3 et I9) : chaque essai de PIN ou de code de secours est compté AVANT d'être vérifié,
+et ne s'efface qu'une fois les données ouvertes par ce code.
 
-Ce qui est attaqué ici : un programme qui empêche Patrimoine d'écrire verrou.sqlite (il le tient ouvert en écriture,
-le disque est plein, le fichier est passé en lecture seule) ou qui l'arrête brutalement pendant la vérification.
-Un essai qui ne peut pas être compté n'est pas vérifié : sinon les essais deviendraient illimités.
+Ce qui est attaqué ici, par un programme du même compte :
+- il empêche Patrimoine d'écrire verrou.sqlite (fichier tenu en écriture, disque plein, lecture seule) ou l'arrête
+  brutalement pendant la vérification : un essai qui ne peut pas être compté n'est pas vérifié ;
+- il écrit lui-même dans verrou.sqlite (compteur abaissé, enveloppe ouverte par un code qu'il a choisi, valeur
+  étrangère) : aucun essai rendu, et seule la clé qui ouvre les données prouve le code (reconfirmation comprise).
 """
 import contextlib
 import sqlite3
@@ -13,7 +16,7 @@ from fastapi.testclient import TestClient
 from conftest import TEST_PIN, unlock
 from patrimoine import coffre, db, verrou
 from test_coffre import restart
-from test_verrou import WRONG_PIN, locked_out
+from test_verrou import WRONG_PIN, clocks, locked_out  # noqa: F401 (clocks : fixture)
 
 
 @contextlib.contextmanager
@@ -147,3 +150,153 @@ def test_an_attempt_is_counted_before_its_code_is_checked(con, monkeypatch, kind
     finally:
         auth.close()
     assert failures("pin_failures" if kind == "pin" else "recovery_failures") == 1
+
+
+# --------------------------------------------------------------------------- A2-37 : compteur remis à zéro
+def tamper(**values) -> None:
+    """Un programme du même compte écrit directement dans verrou.sqlite (sans passer par Patrimoine)."""
+    con = sqlite3.connect(db.auth_path())
+    try:
+        sets = ", ".join(f"{k} = ?" for k in values)
+        con.execute(f"UPDATE auth_lock SET {sets} WHERE id = 1", list(values.values()))
+        con.commit()
+    finally:
+        con.close()
+
+
+def planted_slot(pin: str) -> str:
+    """Enveloppe d'une clé quelconque, ouverte par un code choisi par l'attaquant."""
+    return verrou.make_slot(coffre.new_key(), pin)
+
+
+PLANTED_PIN = "739264"
+
+
+def test_a_counter_lowered_by_another_program_gives_no_extra_attempt(anon, clocks):
+    """A2-37. Avant : remettre pin_failures à 0 dans verrou.sqlite rendait des essais, sans fin."""
+    wall, steady = clocks
+    unlock(anon)
+    locked_out(anon)
+    assert [anon.post("/api/verrou/pin", json={"pin": WRONG_PIN}).status_code for _ in range(2)] == [401, 401]
+    tamper(pin_failures=0, pin_blocked_until=0)
+    assert anon.get("/api/verrou").json()["pin"]["failures"] == 2          # ce processus se souvient
+    r = anon.post("/api/verrou/pin", json={"pin": WRONG_PIN})
+    assert r.status_code == 429 and r.json()["tries_before_disable"] == 2     # 3e échec, pas le 1er
+    steady[0] += 31
+    wall[0] += 31
+    tamper(pin_failures=0, pin_blocked_until=0)
+    assert anon.post("/api/verrou/pin", json={"pin": WRONG_PIN}).status_code == 429   # 4e : 2 min
+    steady[0] += 121
+    wall[0] += 121
+    tamper(pin_failures=0, pin_blocked_until=0)
+    assert anon.post("/api/verrou/pin", json={"pin": WRONG_PIN}).status_code == 423   # 5e : bloqué
+    tamper(pin_failures=0, pin_blocked_until=0)
+    assert anon.post("/api/verrou/pin", json={"pin": TEST_PIN}).status_code == 423    # même le bon code
+    assert anon.get("/api/verrou").json()["pin"]["disabled"] is True
+
+
+@pytest.mark.parametrize("vault", ["ferme", "ouvert"])
+def test_an_envelope_planted_by_another_program_does_not_reset_the_counter(anon, vault):
+    """A2-37, variante : une enveloppe posée par un autre programme s'ouvre avec SON code, mais n'ouvre pas les
+    données. Avant : ce « succès » remettait le compteur à zéro (puis l'enveloppe d'origine était remise)."""
+    unlock(anon)
+    locked_out(anon)
+    if vault == "ferme":
+        restart()
+    for _ in range(2):
+        anon.post("/api/verrou/pin", json={"pin": WRONG_PIN})
+    con = db.connect_auth()
+    real = con.execute("SELECT pin_slot FROM auth_lock").fetchone()[0]
+    con.close()
+    tamper(pin_slot=planted_slot(PLANTED_PIN))
+    r = anon.post("/api/verrou/pin", json={"pin": PLANTED_PIN})
+    assert r.status_code != 200 and "token" not in r.json()
+    tamper(pin_slot=real)
+    assert anon.get("/api/verrou").json()["pin"]["failures"] == 3            # l'essai planté a compté
+    assert failures() == 3
+
+
+def test_reconfirmation_needs_the_code_that_opens_the_data(client):
+    """Reconfirmation (I9) : le code doit ouvrir LES données, pas une enveloppe posée à côté. Avant : une enveloppe
+    plantée avec un code choisi permettait de confirmer export, effacement ou ajout d'un appareil biométrique."""
+    session = verrou.session_for(client.headers["Authorization"].split()[1], touch=False)
+    session.confirmed_until = 0
+    tamper(pin_slot=planted_slot(PLANTED_PIN))
+    r = client.post("/api/verrou/confirmer", json={"pin": PLANTED_PIN})
+    assert r.status_code != 200
+    with pytest.raises(verrou.LockError):
+        verrou.require_confirmed(session)
+    assert client.post("/api/verrou/biometrie/inscription/options").status_code == 403
+    assert failures() == 1
+
+
+@pytest.mark.parametrize("vault", ["ferme", "ouvert"])
+def test_a_planted_recovery_envelope_counts_as_a_wrong_code(anon, vault):
+    """A2-37, code de secours : une enveloppe posée par un autre programme ne remet aucun compteur à zéro (ni celui
+    du code de secours, ni celui du PIN) et l'essai compte."""
+    unlock(anon)
+    locked_out(anon)
+    if vault == "ferme":
+        restart()
+    anon.post("/api/verrou/pin", json={"pin": WRONG_PIN})
+    shown, raw = verrou.new_recovery_code()
+    tamper(recovery_slot=planted_slot(raw))
+    r = anon.post("/api/verrou/secours", json={"code": shown})
+    assert r.status_code != 200 and "token" not in r.json()
+    assert failures("recovery_failures") == 1 and failures() == 1
+    assert anon.get("/api/verrou").json()["pin"]["failures"] == 1
+
+
+def test_a_new_pin_clears_the_failures_counted_after_the_recovery_code(anon):
+    """Après le code de secours, le nouveau PIN efface aussi les échecs comptés entre-temps contre l'ancien (en
+    mémoire comme sur le disque), comme avant ce correctif."""
+    recovery = unlock(anon)["recovery_code"]
+    locked_out(anon)
+    r = anon.post("/api/verrou/secours", json={"code": recovery})
+    auth = {"Authorization": f"Bearer {r.json()['token']}"}
+    assert [anon.post("/api/verrou/pin", json={"pin": WRONG_PIN}).status_code for _ in range(2)] == [401, 401]
+    tamper(pin_failures=0)                                  # ce processus se souvient quand même des 2 échecs
+    assert anon.get("/api/verrou").json()["pin"]["failures"] == 2
+    new = "605172"
+    assert anon.post("/api/verrou/changer", json={"new": new, "confirmation": new}, headers=auth).status_code == 200
+    assert anon.get("/api/verrou").json()["pin"]["failures"] == 0 and failures() == 0
+
+
+@pytest.mark.parametrize("foreign", ["beaucoup", -3, 2 ** 40, 1.5, None])
+def test_a_foreign_counter_value_counts_as_disabled(anon, foreign):
+    """Valeur qu'aucune version de Patrimoine n'écrit : en cas de doute, refus (PIN désactivé, sans erreur 500) ;
+    le code de secours remet tout en ordre."""
+    recovery = unlock(anon)["recovery_code"]
+    locked_out(anon)
+    con = sqlite3.connect(db.auth_path())
+    if foreign is None:     # la colonne refuse NULL : un autre programme recrée la table sans cette contrainte
+        con.executescript("PRAGMA writable_schema = ON; UPDATE sqlite_schema SET sql = replace(sql, "
+                          "'pin_failures           INTEGER NOT NULL DEFAULT 0', 'pin_failures INTEGER') "
+                          "WHERE name = 'auth_lock'; PRAGMA writable_schema = OFF;")
+    con.close()
+    tamper(pin_failures=foreign)
+    status = anon.get("/api/verrou")
+    assert status.status_code == 200 and status.json()["pin"]["disabled"] is True
+    assert anon.post("/api/verrou/pin", json={"pin": TEST_PIN}).status_code == 423
+    r = anon.post("/api/verrou/secours", json={"code": recovery})
+    assert r.status_code == 200 and r.json()["must_change"] is True
+    assert anon.get("/api/verrou").json()["pin"]["failures"] == 0
+
+
+def test_no_attempt_while_another_program_holds_the_data(anon, monkeypatch):
+    """La ligne de commande tient les données ouvertes : le code n'est ni vérifié ni compté (il ne pourrait pas être
+    prouvé), et le message le dit."""
+    unlock(anon)
+    locked_out(anon)
+    restart()
+    derived = count_derivations(monkeypatch)
+    holder = coffre._acquire_file_lock()
+    try:
+        r = anon.post("/api/verrou/pin", json={"pin": TEST_PIN})
+        assert r.status_code == 409 and r.json()["busy"] is True and "autre programme" in r.json()["detail"]
+        r = anon.post("/api/verrou/secours", json={"code": "AAAA-BBBB-CCCC-DDDD"})
+        assert r.status_code == 409 and r.json()["busy"] is True
+    finally:
+        holder.close()
+    assert derived == [] and failures() == 0 and failures("recovery_failures") == 0
+    assert anon.post("/api/verrou/pin", json={"pin": TEST_PIN}).status_code == 200

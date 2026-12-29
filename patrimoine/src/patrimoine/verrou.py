@@ -107,6 +107,10 @@ PIN_FIRST = ("Patrimoine vient de démarrer : déverrouille une première fois a
 VAULT_UNREADABLE = ("Le code est bon, mais le fichier chiffré des données (patrimoine.coffre) est illisible : abîmé "
                     "ou modifié. Remets une copie intacte de ce fichier si tu en as une ; sinon, « patrimoine verrou "
                     "reinitialiser » repart de zéro et tu pourras restaurer une sauvegarde exportée.")
+UNREADABLE_COUNTED = ("Le code ouvre le fichier du verrou, mais le fichier chiffré des données (patrimoine.coffre) est "
+                      "illisible : abîmé ou modifié. Par prudence, cet essai compte comme un essai raté. Remets une copie "
+                      "intacte de ce fichier si tu en as une ; sinon, « patrimoine verrou reinitialiser » repart de zéro "
+                      "et tu pourras restaurer une sauvegarde exportée.")
 UNWRITABLE = ("Le fichier du verrou (verrou.sqlite) ne peut pas être modifié en ce moment : disque plein, fichier en "
               "lecture seule ou tenu par un autre programme. Par prudence, le code n'a pas été vérifié et rien n'a été "
               "ouvert. Libère de la place ou ferme l'autre programme, puis réessaie.")
@@ -124,10 +128,30 @@ def mono() -> float:
 # fin des attentes en cours sur l'horloge monotone (mémoire du processus) : l'heure murale gardée dans la base sert
 # après un redémarrage, bornée à l'attente prévue
 _waits: dict[str, float] = {}
+# plus haut nombre d'échecs que ce processus a compté, par compteur (« plancher ») : un programme qui remet le
+# compteur de verrou.sqlite à zéro pendant que l'application tourne ne rend aucun essai. Seul un code qui ouvre
+# vraiment les données (voir _prove) l'efface ; un redémarrage aussi (limite connue : le disque fait foi ensuite)
+_floor: dict[str, int] = {}
+COUNT_MAX = 1_000_000                             # au-delà, ou valeur qui n'est pas un entier : valeur étrangère
 
 
 def forget_waits() -> None:
+    """Attentes et planchers en mémoire oubliés : nouveau PIN, réinitialisation, ou (tests) nouveau processus."""
     _waits.clear()
+    _floor.clear()
+
+
+def _count(value) -> int:
+    """Compteur d'échecs lu dans verrou.sqlite. Une valeur étrangère (texte, négative, démesurée), qu'aucune version
+    de Patrimoine n'écrit, compte comme un blocage : en cas de doute, refus."""
+    if isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= COUNT_MAX:
+        return value
+    return COUNT_MAX
+
+
+def _failures(row: sqlite3.Row, counter: str) -> int:
+    """Échecs d'affilée : le plus grand de verrou.sqlite et de ce que ce processus a déjà compté."""
+    return max(_count(row[counter]), _floor.get(counter, 0))
 
 
 def _remaining(key: str, until: float, planned: int) -> int:
@@ -329,18 +353,46 @@ def _charge(con: sqlite3.Connection, counter: str) -> int:
     Si le compteur ne peut pas être écrit (disque plein, fichier en lecture seule, autre programme qui tient
     verrou.sqlite), le code n'est pas vérifié du tout : vérifier d'abord et compter ensuite rendrait les essais
     illimités dès que l'écriture échoue, et le bon code ouvrirait les données sans avoir été compté. Un arrêt
-    brutal pendant la vérification laisse l'essai compté : en cas de doute, il compte. Une vérification réussie
-    remet ensuite le compteur à zéro."""
+    brutal pendant la vérification laisse l'essai compté : en cas de doute, il compte. Le compteur ne repart à zéro
+    qu'une fois les données ouvertes par ce code (_prove), et ce processus n'oublie pas les échecs qu'il a comptés,
+    même si un autre programme abaisse le compteur sur le disque (_floor)."""
     assert counter in COUNTERS
     try:
-        con.execute(f"UPDATE auth_lock SET {counter} = {counter} + 1 WHERE id = 1")  # nosec B608 (nom fixe)
-        count = con.execute(f"SELECT {counter} FROM auth_lock WHERE id = 1").fetchone()[0]  # nosec B608
+        row = con.execute(f"SELECT {counter} FROM auth_lock WHERE id = 1").fetchone()  # nosec B608 (nom fixe)
+        count = min(max(_count(row[0] if row else None), _floor.get(counter, 0)) + 1, COUNT_MAX)
+        con.execute(f"UPDATE auth_lock SET {counter} = ? WHERE id = 1", (count,))  # nosec B608
         con.commit()
     except sqlite3.Error as exc:
         _rollback(con)
         raise LockError(503, UNWRITABLE, unwritable=True) from exc
+    _floor[counter] = max(_floor.get(counter, 0), count)
     invalidate_policy()
     return count
+
+
+def _zeroed(*counters: str) -> dict:
+    """Colonnes de verrou.sqlite qui remettent ces compteurs d'échecs (et leurs attentes) à zéro."""
+    values = {}
+    for counter in counters:
+        assert counter in COUNTERS
+        values |= {counter: 0, f"{counter.split('_')[0]}_blocked_until": 0}
+    return values
+
+
+def _forget(*counters: str) -> None:
+    """Ces compteurs d'échecs oubliés en mémoire (plancher et attente) : après leur remise à zéro sur le disque."""
+    for counter in counters:
+        assert counter in COUNTERS
+        _floor.pop(counter, None)
+        _waits.pop(counter.split("_")[0], None)               # pin | recovery
+
+
+def _prove(con: sqlite3.Connection, *counters: str, **values) -> None:
+    """Le code (ou l'appareil) vient d'ouvrir LES données : la clé qu'il donne est celle du coffre, ouvert avec elle
+    ou déjà ouvert avec la même. Ses échecs sont alors effacés, en mémoire et sur le disque. Une enveloppe posée par
+    un autre programme s'ouvre avec un code qu'il a choisi, mais n'ouvre pas les données : elle n'efface rien."""
+    _forget(*counters)
+    _record(con, values | _zeroed(*counters))
 
 
 def _record(con: sqlite3.Connection, values: dict | None = None, *events: tuple[str, str]) -> bool:
@@ -474,7 +526,7 @@ def new_recovery_code() -> tuple[str, str]:
 
 # --------------------------------------------------------------------------- état et réglages
 def _pin_state(row: sqlite3.Row, t: float) -> dict:
-    failures = row["pin_failures"]
+    failures = _failures(row, "pin_failures")
     wait = _remaining("pin", row["pin_blocked_until"], BLOCKS.get(failures, 0))
     disabled = failures >= PIN_DISABLED_AFTER or (_set_up(row) and not _pin_usable(row))
     return {"failures": failures, "wait": wait, "disabled": disabled, "limit": PIN_DISABLED_AFTER,
@@ -493,7 +545,7 @@ def status(con: sqlite3.Connection) -> dict:
             # code de secours qui vient de servir : plus disponible (un nouveau vient avec le nouveau PIN)
             "has_recovery": bool(row["recovery_slot"] or row["recovery_hash"]) and not _recovery_in_progress(),
             "recovery_wait": _remaining("recovery", row["recovery_blocked_until"],
-                                        _recovery_wait_for(row["recovery_failures"])),
+                                        _recovery_wait_for(_failures(row, "recovery_failures"))),
             "vault_open": coffre.is_open(),
             "https": cadenas.context() is not None}       # cadenas : la page passe en https si le navigateur le reconnaît
 
@@ -628,7 +680,7 @@ def require_confirmed(session: Session) -> None:
 
 def confirm_pin(con: sqlite3.Connection, session: Session, pin: str) -> None:
     with _attempts:
-        _check_pin(con, pin)
+        _verified_pin(con, pin)
         session.confirmed_until = mono() + CONFIRM_TTL
         _record(con, None, ("confirmation", "code PIN"))
 
@@ -755,11 +807,34 @@ def _encrypt_legacy(con: sqlite3.Connection, *, pin: str | None = None, recovery
     return shown
 
 
+def _not_busy() -> None:
+    """Données tenues par un autre programme (la ligne de commande pendant une commande, par exemple) : refus avant
+    de compter ou de vérifier quoi que ce soit, le code ne pourrait pas être prouvé."""
+    if not coffre.is_open() and coffre.held_elsewhere():
+        raise LockError(409, str(coffre.Occupe()), busy=True)
+
+
+def _open_counted(con: sqlite3.Connection, key: bytes) -> None:
+    """Ouvre les données avec la clé sortie d'une enveloppe : c'est la seule preuve que le code est le bon. Si elles
+    ne s'ouvrent pas, l'essai reste compté : une enveloppe posée par un autre programme s'ouvre avec le code qu'il a
+    choisi, mais pas les données."""
+    try:
+        _open_vault(con, key)
+    except LockError as exc:
+        if exc.extra.get("unreadable"):
+            raise LockError(409, UNREADABLE_COUNTED, unreadable=True) from exc
+        raise
+
+
 def _unlock_with_pin(con: sqlite3.Connection, pin: str) -> str | None:
+    _not_busy()
     key = _check_pin(con, pin)
     if key is None:
-        return _encrypt_legacy(con, pin=pin)
-    _open_vault(con, key)
+        shown = _encrypt_legacy(con, pin=pin)
+        _prove(con, "pin_failures")
+        return shown
+    _open_counted(con, key)
+    _pin_proven(con, key, pin)
     return None
 
 
@@ -846,7 +921,8 @@ def _duration(seconds: int) -> str:
 
 def _check_pin(con: sqlite3.Connection, pin: str) -> bytes | None:
     """Vérifie le PIN en comptant l'essai et renvoie la clé des données (None : PIN juste, mais gardé en empreinte
-    par une version sans coffre). Lève LockError en cas d'échec ou de blocage."""
+    par une version sans coffre). L'essai reste compté tant que les données ne s'ouvrent pas avec cette clé (voir
+    _pin_proven). Lève LockError en cas d'échec ou de blocage."""
     row = _row(con)
     if not _pin_usable(row):
         if row["recovery_slot"]:
@@ -868,14 +944,28 @@ def _check_pin(con: sqlite3.Connection, pin: str) -> bytes | None:
         ok = key is not None
     elif ok:
         ok = _matches(row["pin_hash"], pin)
+    if ok and coffre.is_open() and (key is None or not coffre.same_key(key)):
+        ok = False      # n'ouvre pas les données déjà ouvertes : enveloppe ou empreinte posée par un autre programme
     if not ok:
         raise _register_failure(con, failures, t)
-    _waits.pop("pin", None)
-    values = {"pin_failures": 0, "pin_blocked_until": 0}
-    if key is not None and _slot_outdated(row["pin_slot"]):
-        values["pin_slot"] = make_slot(key, pin)                # réglage de dérivation renforcé depuis
-    _record(con, values)
     return key
+
+
+def _pin_proven(con: sqlite3.Connection, key: bytes | None, pin: str) -> None:
+    """Le PIN vient d'ouvrir les données (voir _prove) ; son enveloppe est refaite si le réglage de dérivation a
+    été renforcé depuis sa création."""
+    slot = _row(con)["pin_slot"]
+    extra = {"pin_slot": make_slot(key, pin)} if key is not None and slot and _slot_outdated(slot) else {}
+    _prove(con, "pin_failures", **extra)
+
+
+def _verified_pin(con: sqlite3.Connection, pin: str) -> None:
+    """PIN tapé pendant que les données sont ouvertes (reconfirmation, changement, nouveau code de secours) : il
+    doit ouvrir CES données, pas une enveloppe posée à côté."""
+    key = _check_pin(con, pin)
+    if key is None or not coffre.same_key(key):     # données verrouillées entre-temps : rien n'est prouvé
+        raise LockError(409, "Patrimoine vient d'être verrouillé : déverrouille-le de nouveau, puis recommence.")
+    _pin_proven(con, key, pin)
 
 
 def _opened(con: sqlite3.Connection, event: str, method: str, must_change: bool = False) -> dict:
@@ -901,9 +991,11 @@ def unlock_recovery(con: sqlite3.Connection, code: str) -> dict:
             raise LockError(409, "Ce code de secours vient déjà de servir : choisis ton nouveau code PIN dans la "
                                  "fenêtre où tu l'as tapé (un nouveau code de secours te sera donné).")
         t = now()
-        wait = _remaining("recovery", row["recovery_blocked_until"], _recovery_wait_for(row["recovery_failures"]))
+        wait = _remaining("recovery", row["recovery_blocked_until"],
+                          _recovery_wait_for(_failures(row, "recovery_failures")))
         if wait:
             raise LockError(429, f"Trop d'essais : réessaie dans {_duration(wait)}.", wait=wait)
+        _not_busy()
         failures = _charge(con, "recovery_failures")            # compté avant d'être vérifié
         raw = normalize_recovery(code)
         key = None
@@ -913,6 +1005,8 @@ def unlock_recovery(con: sqlite3.Connection, code: str) -> dict:
             ok = key is not None
         elif ok:
             ok = _matches(row["recovery_hash"], raw)
+        if ok and coffre.is_open() and (key is None or not coffre.same_key(key)):
+            ok = False      # n'ouvre pas les données déjà ouvertes : enveloppe ou empreinte posée par un autre programme
         if not ok:
             wait = _recovery_wait_for(failures)
             if wait:
@@ -921,14 +1015,13 @@ def unlock_recovery(con: sqlite3.Connection, code: str) -> dict:
             if wait:
                 raise LockError(429, f"Code de secours incorrect. Réessaie dans {_duration(wait)}.", wait=wait)
             raise LockError(401, "Code de secours incorrect.")
-        # le code de secours prouve l'identité : nouveau PIN obligatoire, qui viendra avec un nouveau code de secours ;
-        # d'ici là il ne resservira pas (voir _recovery_in_progress)
-        _record(con, {"recovery_failures": 0, "recovery_blocked_until": 0, "pin_failures": 0, "pin_blocked_until": 0})
-        forget_waits()
         if key is None:
             _encrypt_legacy(con, recovery=raw)
         else:
-            _open_vault(con, key)
+            _open_counted(con, key)
+        # le code de secours prouve l'identité : nouveau PIN obligatoire, qui viendra avec un nouveau code de secours ;
+        # d'ici là il ne resservira pas (voir _recovery_in_progress)
+        _prove(con, "recovery_failures", "pin_failures")
         return _opened(con, "secours_ok", "secours", must_change=True)
 
 
@@ -939,7 +1032,7 @@ def change_pin(con: sqlite3.Connection, session: Session, token: str, current: s
     with _attempts:
         key = coffre.key()                  # une session n'existe que coffre ouvert
         if not session.must_change:
-            _check_pin(con, current or "")
+            _verified_pin(con, current or "")
         if new != confirmation:
             raise LockError(400, "Les deux nouveaux codes ne correspondent pas.")
         why = pin_problem(new)
@@ -948,13 +1041,15 @@ def change_pin(con: sqlite3.Connection, session: Session, token: str, current: s
         row = _row(con)
         if open_slot(row["pin_slot"], new) is not None or _matches(row["pin_hash"], new):
             raise LockError(400, "Choisis un code différent de l'ancien.")
-        values = {"pin_slot": make_slot(key, new), "pin_hash": None, "pin_failures": 0, "pin_blocked_until": 0}
+        # nouveau PIN (et, après un code de secours, nouveau code de secours) : les échecs des anciens ne comptent plus
+        counters = ("pin_failures", "recovery_failures") if session.must_change else ("pin_failures",)
+        values = {"pin_slot": make_slot(key, new), "pin_hash": None} | _zeroed(*counters)
         recovery = None
         if session.must_change:
             recovery, raw = new_recovery_code()
-            values |= {"recovery_slot": make_slot(key, raw), "recovery_hash": None, "recovery_failures": 0,
-                       "recovery_blocked_until": 0}
+            values |= {"recovery_slot": make_slot(key, raw), "recovery_hash": None}
         _update(con, **values)
+        _forget(*counters)
         session.must_change = False
         session.confirmed_until = mono() + CONFIRM_TTL
         close_other_sessions(token)
@@ -967,11 +1062,10 @@ def change_pin(con: sqlite3.Connection, session: Session, token: str, current: s
 def regenerate_recovery(con: sqlite3.Connection, pin: str) -> str:
     with _attempts:
         key = coffre.key()
-        _check_pin(con, pin)
+        _verified_pin(con, pin)
         shown, raw = new_recovery_code()
-        _update(con, recovery_slot=make_slot(key, raw), recovery_hash=None, recovery_failures=0,
-                recovery_blocked_until=0)
-        _waits.pop("recovery", None)
+        _update(con, recovery_slot=make_slot(key, raw), recovery_hash=None, **_zeroed("recovery_failures"))
+        _forget("recovery_failures")                # nouveau code : les échecs de l'ancien ne comptent plus
         log_event(con, "secours_nouveau")
         return shown
 
@@ -1221,9 +1315,7 @@ def unlock_passkey(con: sqlite3.Connection, credential: dict, origin: str, prf: 
                 raise LockError(409, PIN_FIRST, pin_first=True)
             _open_vault(con, key)
         # la biométrie prouve l'identité : le PIN redevient utilisable s'il était bloqué
-        if _row(con)["pin_failures"]:
-            _update(con, pin_failures=0, pin_blocked_until=0)
-        _waits.pop("pin", None)
+        _prove(con, "pin_failures")
         return _opened(con, "bio_ok", "biometrie")
 
 
