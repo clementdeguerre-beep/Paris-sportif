@@ -162,7 +162,7 @@ async def vault_closed(_: Request, exc: coffre.Ferme):
 
 # bornes des entrées : montants finis et raisonnables, textes courts, mois au format AAAA-MM
 Money = Annotated[float, Field(allow_inf_nan=False, ge=-1e12, le=1e12)]
-Month = Annotated[str | None, Query(pattern=r"^\d{4}-(0[1-9]|1[0-2])$")]
+Month = Annotated[str | None, Query(pattern=analytics.MONTH_PATTERN)]       # \d acceptait « 𝟐𝟎𝟐𝟓 » (A6-05)
 
 
 @app.exception_handler(RequestValidationError)

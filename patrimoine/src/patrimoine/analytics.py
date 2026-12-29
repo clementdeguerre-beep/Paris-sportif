@@ -28,6 +28,9 @@ MONTHS_FR = ["janvier", "février", "mars", "avril", "mai", "juin", "juillet", "
              "novembre", "décembre"]
 MONTHS_SHORT = ["janv.", "févr.", "mars", "avr.", "mai", "juin", "juil.", "août", "sept.", "oct.", "nov.", "déc."]
 LIQUID_TYPES = ("courant", "epargne")
+# Mois qu'une page peut demander : AAAA-MM en chiffres ASCII, de 1900 à 2200 comme les dates enregistrées (A6-05).
+MONTH_PATTERN = r"^(19[0-9]{2}|2[01][0-9]{2}|2200)-(0[1-9]|1[0-2])$"
+MAX_MONTHS = 1200          # cent ans : bien au-delà de toute page (dix ans d'historique au plus)
 INVEST_TYPES = ("investissement", "assurance-vie", "crypto")
 
 
@@ -46,12 +49,24 @@ def add_months(m: str, k: int) -> str:
     return f"{idx // 12:04d}-{idx % 12 + 1:02d}"
 
 
+def is_month(m) -> bool:
+    return isinstance(m, str) and re.fullmatch(MONTH_PATTERN, m) is not None
+
+
+def _month_index(m: str) -> int:
+    if not (isinstance(m, str) and re.fullmatch(r"[0-9]{4}-(0[1-9]|1[0-2])", m)):
+        raise ValueError("mois illisible")
+    return int(m[:4]) * 12 + int(m[5:7]) - 1
+
+
 def month_range(a: str, b: str) -> list[str]:
-    out, m = [], a
-    while m <= b:
-        out.append(m)
-        m = add_months(m, 1)
-    return out
+    """Mois de a à b inclus. Compte sur des numéros de mois, jamais en comparant les textes : « 10000-01 » vient avant
+    « 9999-12 » dans l'ordre alphabétique et les chiffres ASCII avant tous les autres, d'où une boucle sans fin qui
+    épuisait la mémoire (A6-05). Plus de cent ans d'un coup : erreur de programme, pas une page à calculer."""
+    start, end = _month_index(a), _month_index(b)
+    if end - start >= MAX_MONTHS:
+        raise ValueError("intervalle de mois trop long")
+    return [f"{i // 12:04d}-{i % 12 + 1:02d}" for i in range(start, end + 1)]
 
 
 def months_between(a: str, b: str) -> int:
@@ -180,7 +195,7 @@ def monthly_flows(data: Data) -> dict[str, dict]:
 
 
 def pick_month(data: Data, requested: str | None = None) -> str:
-    if requested and re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", requested):
+    if is_month(requested):
         return requested
     with_data = {t["date"][:7] for t in data.tx}
     cur = ym(data.today)
