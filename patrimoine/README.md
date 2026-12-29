@@ -21,8 +21,12 @@ Quand une mise à jour change l'icône, le raccourci est remplacé : une icône 
 l'étagère est alors à épingler de nouveau depuis le lanceur.
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/clementdeguerre-beep/Paris-sportif/claude/magical-cray-hh3qpu/patrimoine/scripts/install_chromebook.sh)
+bash <(curl -fsSL https://raw.githubusercontent.com/clementdeguerre-beep/Paris-sportif/EMPREINTE/patrimoine/scripts/install_chromebook.sh) EMPREINTE
 ```
+
+`EMPREINTE` : les 40 caractères du commit à installer, écrits deux fois, donnés avec chaque mise à jour.
+L'installeur installe exactement ce commit (vérifié par git), et seulement s'il est sur la branche de
+Patrimoine. Sans empreinte complète, ou si le téléchargement est coupé, il n'exécute rien.
 
 **À la main** (Python 3.11 ou plus récent) :
 
