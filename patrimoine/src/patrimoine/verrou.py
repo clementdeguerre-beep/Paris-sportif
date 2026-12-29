@@ -1176,8 +1176,11 @@ def _purge_untrusted(con: sqlite3.Connection, only_id: int | None = None) -> int
     if not coffre.is_open():
         return 0
     key = coffre.key()
-    where, args = (" WHERE id = ?", (only_id,)) if only_id is not None else ("", ())
-    bad = [r["id"] for r in con.execute("SELECT * FROM auth_passkeys" + where, args) if not _trusted(r, key)]
+    if only_id is None:
+        rows = con.execute("SELECT * FROM auth_passkeys").fetchall()
+    else:
+        rows = con.execute("SELECT * FROM auth_passkeys WHERE id = ?", (only_id,)).fetchall()
+    bad = [r["id"] for r in rows if not _trusted(r, key)]
     if not bad:
         return 0
     try:
