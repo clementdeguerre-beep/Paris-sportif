@@ -107,6 +107,9 @@ PIN_FIRST = ("Patrimoine vient de démarrer : déverrouille une première fois a
 VAULT_UNREADABLE = ("Le code est bon, mais le fichier chiffré des données (patrimoine.coffre) est illisible : abîmé "
                     "ou modifié. Remets une copie intacte de ce fichier si tu en as une ; sinon, « patrimoine verrou "
                     "reinitialiser » repart de zéro et tu pourras restaurer une sauvegarde exportée.")
+UNWRITABLE = ("Le fichier du verrou (verrou.sqlite) ne peut pas être modifié en ce moment : disque plein, fichier en "
+              "lecture seule ou tenu par un autre programme. Par prudence, le code n'a pas été vérifié et rien n'a été "
+              "ouvert. Libère de la place ou ferme l'autre programme, puis réessaie.")
 
 
 def now() -> float:
@@ -297,12 +300,69 @@ def _row(con: sqlite3.Connection) -> sqlite3.Row:
     return row
 
 
-def _update(con: sqlite3.Connection, **values) -> None:
-    values["updated_at"] = datetime.now().isoformat(timespec="seconds")
+def _set(con: sqlite3.Connection, values: dict) -> None:
+    values = dict(values, updated_at=datetime.now().isoformat(timespec="seconds"))
     sets = ", ".join(f"{k} = ?" for k in values)          # noms de colonnes : uniquement ceux de ce module
     con.execute(f"UPDATE auth_lock SET {sets} WHERE id = 1", list(values.values()))  # nosec B608
+
+
+def _update(con: sqlite3.Connection, **values) -> None:
+    _set(con, values)
     con.commit()
     invalidate_policy()
+
+
+def _rollback(con: sqlite3.Connection) -> None:
+    try:
+        con.rollback()
+    except sqlite3.Error:
+        pass
+
+
+COUNTERS = ("pin_failures", "recovery_failures")
+
+
+def _charge(con: sqlite3.Connection, counter: str) -> int:
+    """Compte l'essai AVANT de vérifier le code (invariant I3 : au plus 5 essais de PIN, même en cas de panne) et
+    renvoie le nombre d'échecs d'affilée, celui-ci compris.
+
+    Si le compteur ne peut pas être écrit (disque plein, fichier en lecture seule, autre programme qui tient
+    verrou.sqlite), le code n'est pas vérifié du tout : vérifier d'abord et compter ensuite rendrait les essais
+    illimités dès que l'écriture échoue, et le bon code ouvrirait les données sans avoir été compté. Un arrêt
+    brutal pendant la vérification laisse l'essai compté : en cas de doute, il compte. Une vérification réussie
+    remet ensuite le compteur à zéro."""
+    assert counter in COUNTERS
+    try:
+        con.execute(f"UPDATE auth_lock SET {counter} = {counter} + 1 WHERE id = 1")  # nosec B608 (nom fixe)
+        count = con.execute(f"SELECT {counter} FROM auth_lock WHERE id = 1").fetchone()[0]  # nosec B608
+        con.commit()
+    except sqlite3.Error as exc:
+        _rollback(con)
+        raise LockError(503, UNWRITABLE, unwritable=True) from exc
+    invalidate_policy()
+    return count
+
+
+def _record(con: sqlite3.Connection, values: dict | None = None, *events: tuple[str, str]) -> bool:
+    """Ce qui suit un essai déjà compté (attente, remise à zéro, journal) : une seule transaction, qui ne fait pas
+    échouer l'essai si verrou.sqlite refuse l'écriture. Rien ne s'ouvre pour autant : le compteur est déjà sur le
+    disque (_charge) ; au pire, une attente n'est mesurée qu'en mémoire (horloge monotone) ou le compteur reste
+    plus haut que nécessaire."""
+    try:
+        if values:
+            _set(con, values)
+        for event, detail in events:
+            _note(con, event, detail)
+        con.commit()
+    except sqlite3.Error as exc:
+        _rollback(con)
+        log.warning("verrou.sqlite n'a pas pu être écrit (%s) : %s",
+                    ", ".join(e for e, _ in events) or ", ".join(values or ()), exc)
+        return False
+    finally:
+        if values:
+            invalidate_policy()
+    return True
 
 
 # --------------------------------------------------------------------------- journal de sécurité
@@ -340,6 +400,14 @@ SUCCESS = ("creation", "pin_ok", "secours_ok", "bio_ok")
 FAILURES = ("pin_echec", "secours_echec", "bio_echec")
 
 
+def _note(con: sqlite3.Connection, event: str, detail: str = "") -> None:
+    """Ligne du journal dans la transaction en cours (sans l'enregistrer) : voir log_event."""
+    con.execute("INSERT INTO auth_events(at, event, detail) VALUES (?, ?, ?)",
+                (datetime.now().isoformat(timespec="seconds"), event, (detail or "")[:200]))
+    con.execute("DELETE FROM auth_events WHERE event = ? AND id <= "
+                "(SELECT MAX(id) FROM auth_events WHERE event = ?) - ?", (event, event, JOURNAL_PER_EVENT))
+
+
 def log_event(con: sqlite3.Connection, event: str, detail: str = "") -> None:
     """Trace d'une action sensible (jamais de code, de jeton ni de donnée bancaire).
 
@@ -347,10 +415,7 @@ def log_event(con: sqlite3.Connection, event: str, detail: str = "") -> None:
     milliers de lignes au plus). Une rafale d'échecs, que n'importe quel programme de l'ordinateur peut provoquer
     sans déverrouiller (réponses biométriques bidon), ne chasse donc que des échecs du même type : jamais la trace
     d'un export, d'un effacement, d'un changement de PIN ni des essais de PIN ratés."""
-    con.execute("INSERT INTO auth_events(at, event, detail) VALUES (?, ?, ?)",
-                (datetime.now().isoformat(timespec="seconds"), event, (detail or "")[:200]))
-    con.execute("DELETE FROM auth_events WHERE event = ? AND id <= "
-                "(SELECT MAX(id) FROM auth_events WHERE event = ?) - ?", (event, event, JOURNAL_PER_EVENT))
+    _note(con, event, detail)
     con.commit()
 
 
@@ -565,7 +630,7 @@ def confirm_pin(con: sqlite3.Connection, session: Session, pin: str) -> None:
     with _attempts:
         _check_pin(con, pin)
         session.confirmed_until = mono() + CONFIRM_TTL
-        log_event(con, "confirmation", "code PIN")
+        _record(con, None, ("confirmation", "code PIN"))
 
 
 def session_for(token: str | None, touch: bool = True) -> Session | None:
@@ -704,7 +769,7 @@ def open_vault_with_pin(con: sqlite3.Connection, pin: str) -> str | None:
     montrer une fois), sinon None."""
     with _attempts:
         recovery = _unlock_with_pin(con, pin)
-        log_event(con, "pin_ok", "ligne de commande")
+        _record(con, None, ("pin_ok", "ligne de commande"))
         return recovery
 
 
@@ -746,22 +811,22 @@ def setup(con: sqlite3.Connection, pin: str, confirmation: str) -> dict:
         return {"token": open_session(con, "creation"), "recovery_code": shown}
 
 
-def _register_failure(con: sqlite3.Connection, row: sqlite3.Row, t: float) -> LockError:
-    failures = row["pin_failures"] + 1
-    log_event(con, "pin_echec", f"{failures} d'affilée")
+def _register_failure(con: sqlite3.Connection, failures: int, t: float) -> LockError:
+    """Essai raté, déjà compté par _charge : attente ou blocage, puis journal."""
+    events = [("pin_echec", f"{failures} d'affilée")]
     if failures >= PIN_DISABLED_AFTER:
-        _update(con, pin_failures=failures, pin_blocked_until=0)
         _waits.pop("pin", None)
         close_all_sessions()                  # reconnexion complète : tous les onglets ouverts se referment
-        log_event(con, "pin_desactive")
+        _record(con, {"pin_blocked_until": 0}, *events, ("pin_desactive", ""))
         return LockError(423, f"Code incorrect. Après {PIN_DISABLED_AFTER} essais, le code PIN est bloqué et tous les "
                               "onglets ont été verrouillés : déverrouille avec ton code de secours ou la biométrie.",
                          disabled=True, blocked=True, wrong=True)
     wait = BLOCKS.get(failures, 0)
-    _update(con, pin_failures=failures, pin_blocked_until=t + wait if wait else 0)
     if wait:
         _waits["pin"] = mono() + wait
-        log_event(con, "pin_bloque", _duration(wait))
+        events.append(("pin_bloque", _duration(wait)))
+    _record(con, {"pin_blocked_until": t + wait if wait else 0}, *events)
+    if wait:
         left = PIN_DISABLED_AFTER - failures
         return LockError(429, f"Code incorrect, trop d'essais d'affilée : attends {_duration(wait)} avant de réessayer. "
                               f"Encore {left} essai{'s' if left > 1 else ''} avant le blocage du code PIN.",
@@ -795,6 +860,7 @@ def _check_pin(con: sqlite3.Connection, pin: str) -> bytes | None:
                              "ou la biométrie.", disabled=True, blocked=True)
     if state["wait"]:
         raise LockError(429, f"Trop d'essais : réessaie dans {_duration(state['wait'])}.", wait=state["wait"])
+    failures = _charge(con, "pin_failures")                     # compté avant d'être vérifié
     key = None
     ok = isinstance(pin, str) and re.fullmatch(r"\d{6}", pin) is not None
     if ok and row["pin_slot"]:
@@ -803,19 +869,19 @@ def _check_pin(con: sqlite3.Connection, pin: str) -> bytes | None:
     elif ok:
         ok = _matches(row["pin_hash"], pin)
     if not ok:
-        raise _register_failure(con, row, t)
-    if row["pin_failures"] or row["pin_blocked_until"]:
-        _update(con, pin_failures=0, pin_blocked_until=0)
+        raise _register_failure(con, failures, t)
     _waits.pop("pin", None)
+    values = {"pin_failures": 0, "pin_blocked_until": 0}
     if key is not None and _slot_outdated(row["pin_slot"]):
-        _update(con, pin_slot=make_slot(key, pin))              # réglage de dérivation renforcé depuis
+        values["pin_slot"] = make_slot(key, pin)                # réglage de dérivation renforcé depuis
+    _record(con, values)
     return key
 
 
 def _opened(con: sqlite3.Connection, event: str, method: str, must_change: bool = False) -> dict:
     """Session ouverte ; on signale les essais ratés depuis la dernière ouverture (tentative d'intrusion ?)."""
     failed = failures_since_last_success(con)
-    log_event(con, event)
+    _record(con, None, (event, ""))
     return {"token": open_session(con, method, must_change=must_change), "must_change": must_change,
             "failed_attempts": failed}
 
@@ -838,6 +904,7 @@ def unlock_recovery(con: sqlite3.Connection, code: str) -> dict:
         wait = _remaining("recovery", row["recovery_blocked_until"], _recovery_wait_for(row["recovery_failures"]))
         if wait:
             raise LockError(429, f"Trop d'essais : réessaie dans {_duration(wait)}.", wait=wait)
+        failures = _charge(con, "recovery_failures")            # compté avant d'être vérifié
         raw = normalize_recovery(code)
         key = None
         ok = len(raw) == RECOVERY_LENGTH
@@ -847,17 +914,16 @@ def unlock_recovery(con: sqlite3.Connection, code: str) -> dict:
         elif ok:
             ok = _matches(row["recovery_hash"], raw)
         if not ok:
-            failures = row["recovery_failures"] + 1
-            log_event(con, "secours_echec")
             wait = _recovery_wait_for(failures)
-            _update(con, recovery_failures=failures, recovery_blocked_until=t + wait if wait else 0)
             if wait:
                 _waits["recovery"] = mono() + wait
+            _record(con, {"recovery_blocked_until": t + wait if wait else 0}, ("secours_echec", ""))
+            if wait:
                 raise LockError(429, f"Code de secours incorrect. Réessaie dans {_duration(wait)}.", wait=wait)
             raise LockError(401, "Code de secours incorrect.")
         # le code de secours prouve l'identité : nouveau PIN obligatoire, qui viendra avec un nouveau code de secours ;
         # d'ici là il ne resservira pas (voir _recovery_in_progress)
-        _update(con, recovery_failures=0, recovery_blocked_until=0, pin_failures=0, pin_blocked_until=0)
+        _record(con, {"recovery_failures": 0, "recovery_blocked_until": 0, "pin_failures": 0, "pin_blocked_until": 0})
         forget_waits()
         if key is None:
             _encrypt_legacy(con, recovery=raw)
