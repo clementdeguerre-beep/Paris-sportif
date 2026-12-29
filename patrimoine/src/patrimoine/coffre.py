@@ -56,6 +56,14 @@ class Occupe(Exception):
         super().__init__(message)
 
 
+class Existe(Exception):
+    """Un fichier de données chiffrées existe déjà : des données neuves ne le remplacent jamais."""
+
+    def __init__(self, message: str = "Des données chiffrées existent déjà : elles ne sont jamais remplacées par des "
+                                      "données neuves. Déverrouille avec ton code PIN ou ton code de secours."):
+        super().__init__(message)
+
+
 class Illisible(Exception):
     """Fichier chiffré illisible : clé fausse, fichier abîmé ou modifié."""
 
@@ -271,8 +279,11 @@ def _install(k: bytes, fill: Callable[[sqlite3.Connection], None]) -> None:
 
 
 def create(k: bytes, plain: Path | None = None) -> None:
-    """Nouveau coffre (création du PIN) : vide, ou rempli avec la base en clair d'une version précédente."""
+    """Nouveau coffre (création du PIN) : vide, ou rempli avec la base en clair d'une version précédente. Jamais à la
+    place d'un fichier chiffré existant (Existe) : seule la clé de ce fichier l'ouvre et le réécrit (A2-58)."""
     with _state:
+        if is_open() or exists():
+            raise Existe()
         close()
         if plain is not None and plain.exists():
             _prepare_dir()

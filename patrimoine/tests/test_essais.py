@@ -15,7 +15,7 @@ from fastapi.testclient import TestClient
 
 from conftest import TEST_PIN, unlock
 from patrimoine import coffre, db, verrou
-from test_coffre import restart
+from test_coffre import SECRET_LABEL, add_secret_account, restart
 from test_verrou import WRONG_PIN, clocks, locked_out  # noqa: F401 (clocks : fixture)
 
 
@@ -300,3 +300,102 @@ def test_no_attempt_while_another_program_holds_the_data(anon, monkeypatch):
         holder.close()
     assert derived == [] and failures() == 0 and failures("recovery_failures") == 0
     assert anon.post("/api/verrou/pin", json={"pin": TEST_PIN}).status_code == 200
+
+
+# --------------------------------------------------------------------------- A2-58 : empreintes de l'ancien format
+def planted_hash(code: str) -> str:
+    """Empreinte argon2 de l'ancien format (version sans coffre), calculée par l'attaquant pour un code choisi."""
+    return verrou.HASHER.hash(code)
+
+
+def accounts_after_real_unlock(c, column: str, real) -> list[str]:
+    """L'enveloppe d'origine remise et l'empreinte retirée : le vrai PIN ouvre-t-il encore les mêmes données ?"""
+    tamper(**{column: real, column.replace("_slot", "_hash"): None})
+    locked_out(c)
+    unlock(c)
+    data = db.connect()
+    try:
+        return [row[0] for row in data.execute("SELECT name FROM accounts")]
+    finally:
+        data.close()
+
+
+def slot(column: str):
+    con = db.connect_auth()
+    try:
+        return con.execute(f"SELECT {column} FROM auth_lock").fetchone()[0]
+    finally:
+        con.close()
+
+
+@pytest.mark.parametrize("vault", ["ferme", "ouvert"])
+def test_a_planted_old_pin_hash_opens_nothing_and_overwrites_nothing(anon, vault):
+    """A2-58. Un autre programme retire l'enveloppe du PIN et pose l'empreinte (ancien format) d'un code qu'il a
+    choisi. Avant, données fermées : ce code « convertissait » des données déjà chiffrées ; le fichier chiffré était
+    remplacé par un coffre vide (données perdues) et une session ouverte."""
+    unlock(anon)
+    add_secret_account(anon)
+    locked_out(anon)
+    if vault == "ferme":
+        restart()
+    before, real = coffre.path().read_bytes(), slot("pin_slot")
+    tamper(pin_slot=None, pin_hash=planted_hash(PLANTED_PIN))
+    r = anon.post("/api/verrou/pin", json={"pin": PLANTED_PIN})
+    assert r.status_code != 200 and "token" not in r.json(), r.text
+    assert coffre.path().read_bytes() == before and coffre.is_open() is (vault == "ouvert")
+    assert failures() == 1                                                    # l'essai planté a compté
+    assert SECRET_LABEL in accounts_after_real_unlock(anon, "pin_slot", real)
+
+
+@pytest.mark.parametrize("vault", ["ferme", "ouvert"])
+def test_a_planted_old_recovery_hash_opens_nothing_and_overwrites_nothing(anon, vault):
+    """A2-58, code de secours : même attaque avec l'empreinte d'un code de secours choisi par l'attaquant."""
+    unlock(anon)
+    add_secret_account(anon)
+    locked_out(anon)
+    if vault == "ferme":
+        restart()
+    before, real = coffre.path().read_bytes(), slot("recovery_slot")
+    shown, raw = verrou.new_recovery_code()
+    tamper(recovery_slot=None, recovery_hash=planted_hash(raw))
+    r = anon.post("/api/verrou/secours", json={"code": shown})
+    assert r.status_code != 200 and "token" not in r.json(), r.text
+    assert coffre.path().read_bytes() == before and coffre.is_open() is (vault == "ouvert")
+    assert failures("recovery_failures") == 1
+    assert SECRET_LABEL in accounts_after_real_unlock(anon, "recovery_slot", real)
+
+
+def test_reconfirmation_ignores_a_planted_old_pin_hash(client):
+    """A2-58, reconfirmation (I9) : l'empreinte plantée ne confirme ni export, ni effacement, ni nouvel appareil."""
+    session = verrou.session_for(client.headers["Authorization"].split()[1], touch=False)
+    session.confirmed_until = 0
+    tamper(pin_slot=None, pin_hash=planted_hash(PLANTED_PIN))
+    assert client.post("/api/verrou/confirmer", json={"pin": PLANTED_PIN}).status_code != 200
+    with pytest.raises(verrou.LockError):
+        verrou.require_confirmed(session)
+    assert client.post("/api/verrou/biometrie/inscription/options").status_code == 403
+    assert failures() == 1
+
+
+def test_the_terminal_ignores_a_planted_old_pin_hash(con, monkeypatch, capsys):
+    """A2-58, ligne de commande : même refus, et le fichier chiffré n'est pas réécrit."""
+    from patrimoine import cli
+    con.close()
+    restart()
+    before = coffre.path().read_bytes()
+    tamper(pin_slot=None, pin_hash=planted_hash(PLANTED_PIN))
+    monkeypatch.setattr(cli.getpass, "getpass", lambda prompt="": PLANTED_PIN)
+    with pytest.raises(SystemExit):
+        cli.main(["info"])
+    assert "Opérations" not in capsys.readouterr().out
+    assert coffre.path().read_bytes() == before and not coffre.is_open()
+
+
+def test_new_data_never_replace_encrypted_data(client):
+    """Dernier filet : quel que soit le chemin, un coffre neuf ne remplace jamais un fichier chiffré existant."""
+    add_secret_account(client)
+    before = coffre.path().read_bytes()
+    restart()
+    with pytest.raises(coffre.Existe):
+        coffre.create(coffre.new_key())
+    assert coffre.path().read_bytes() == before

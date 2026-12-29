@@ -511,6 +511,13 @@ def failures_since_last_success(con: sqlite3.Connection) -> int:
                        (last, *FAILURES)).fetchone()[0]
 
 
+def _legacy_allowed() -> bool:
+    """Empreintes de l'ancien format (version sans coffre) : elles ne servent qu'une fois, pour chiffrer la base en
+    clair de cette version. Dès que des données chiffrées existent, une empreinte ne peut venir que d'un autre
+    programme : elle ne prouve rien, et l'essai compte comme raté (A2-58)."""
+    return not (coffre.is_open() or coffre.exists())
+
+
 def _pin_usable(row: sqlite3.Row) -> bool:
     return bool(row["pin_slot"] or row["pin_hash"])
 
@@ -792,6 +799,8 @@ def _open_vault(con: sqlite3.Connection, key: bytes) -> None:
         raise LockError(409, VAULT_UNREADABLE, unreadable=True) from exc
     except coffre.Occupe as exc:
         raise LockError(409, str(exc), busy=True) from exc
+    except coffre.Existe as exc:
+        raise LockError(409, str(exc)) from exc
     if had_legacy:
         _forget_legacy()
     else:
@@ -826,6 +835,8 @@ def _encrypt_legacy(con: sqlite3.Connection, *, pin: str | None = None, recovery
         _restore(con, row, "pin_slot", "recovery_slot", "pin_hash", "recovery_hash")
         if isinstance(exc, coffre.Occupe):
             raise LockError(409, str(exc), busy=True) from exc
+        if isinstance(exc, coffre.Existe):
+            raise LockError(409, str(exc)) from exc
         raise
     _forget_legacy()
     log_event(con, "chiffrement")
@@ -905,6 +916,8 @@ def setup(con: sqlite3.Connection, pin: str, confirmation: str) -> dict:
             _restore(con, row, "pin_slot", "recovery_slot", "pin_hash", "recovery_hash")
             if isinstance(exc, coffre.Occupe):
                 raise LockError(409, str(exc), busy=True) from exc
+            if isinstance(exc, coffre.Existe):
+                raise LockError(409, str(exc)) from exc
             raise
         _forget_legacy()
         close_all_sessions()
@@ -947,7 +960,7 @@ def _duration(seconds: int) -> str:
 
 def _check_pin(con: sqlite3.Connection, pin: str) -> bytes | None:
     """Vérifie le PIN en comptant l'essai et renvoie la clé des données (None : PIN juste, mais gardé en empreinte
-    par une version sans coffre). L'essai reste compté tant que les données ne s'ouvrent pas avec cette clé (voir
+    par une version sans coffre, et aucune donnée chiffrée encore). L'essai reste compté tant que les données ne s'ouvrent pas avec cette clé (voir
     _pin_proven). Lève LockError en cas d'échec ou de blocage."""
     row = _row(con)
     if not _pin_usable(row):
@@ -969,7 +982,7 @@ def _check_pin(con: sqlite3.Connection, pin: str) -> bytes | None:
         key = open_slot(row["pin_slot"], pin)
         ok = key is not None
     elif ok:
-        ok = _matches(row["pin_hash"], pin)
+        ok = _legacy_allowed() and _matches(row["pin_hash"], pin)
     if ok and coffre.is_open() and (key is None or not coffre.same_key(key)):
         ok = False      # n'ouvre pas les données déjà ouvertes : enveloppe ou empreinte posée par un autre programme
     if not ok:
@@ -1031,7 +1044,7 @@ def unlock_recovery(con: sqlite3.Connection, code: str) -> dict:
             key = open_slot(row["recovery_slot"], raw)
             ok = key is not None
         elif ok:
-            ok = _matches(row["recovery_hash"], raw)
+            ok = _legacy_allowed() and _matches(row["recovery_hash"], raw)
         if ok and coffre.is_open() and (key is None or not coffre.same_key(key)):
             ok = False      # n'ouvre pas les données déjà ouvertes : enveloppe ou empreinte posée par un autre programme
         if not ok:
